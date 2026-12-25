@@ -1,0 +1,16 @@
+[package]
+name = "spin14-sensors"
+version = "2.0.1"
+description = "Tablet mode and screen rotation for the Acer Aspire 3 Spin 14, from its two accelerometers"
+license = "CC0-1.0"
+repository = "https://github.com/RareT128/gnome-tablet-ux"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

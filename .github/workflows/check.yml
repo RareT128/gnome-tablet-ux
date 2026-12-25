@@ -1,0 +1,43 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Over stdin and with the type given: for a file, Node 22 lets even a broken module pass.
+      - name: Syntax of the extension
+        run: |
+          for file in tablet-ux@spin14/*.js; do
+            echo "$file"
+            node --input-type=module --check < "$file"
+          done
+
+      - name: metadata.json
+        run: python3 -m json.tool tablet-ux@spin14/metadata.json
+
+      - name: Tests of the extension
+        run: node --test tests/*.test.js
+
+      - name: Installers
+        run: |
+          bash -n install.sh
+          bash -n spin14-sensors/install.sh
+          shellcheck --severity=warning install.sh spin14-sensors/install.sh
+
+      - name: Tests of the sensor service
+        run: cargo test --locked --manifest-path spin14-sensors/Cargo.toml
+
+      - name: Build of the sensor service
+        run: cargo build --locked --release --manifest-path spin14-sensors/Cargo.toml

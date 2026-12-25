@@ -1,0 +1,10 @@
+{
+  "uuid": "tablet-ux@spin14",
+  "name": "Tablet UX",
+  "description": "Tablet mode for convertible laptops. While the device is folded into a tablet, the screen turns with your hand, windows fill the screen, the on-screen keyboard opens where you tap and the windows make room for it, and a thin strip with a pill takes the place of the taskbar (Dash to Panel, if you have it): pull the pill up for the taskbar and the overview, or to the side for the next app. In laptop mode everything is as usual, except that the screen always stands upright.\n\nIt needs a touchscreen, a tablet switch and a motion sensor that GNOME knows about. For the Acer Aspire 3 Spin 14 the spin14-sensors service from the same repository provides the switch and the sensor.",
+  "url": "https://github.com/RareT128/gnome-tablet-ux",
+  "shell-version": [
+    "51"
+  ],
+  "version-name": "2.1.1"
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=Tablet mode and rotation for the Acer Aspire 3 Spin 14 (the two accelerometers of BOSC0200)
+# It loads i2c-dev and uinput, see /etc/modules-load.d/spin14-sensors.conf.
+After=systemd-modules-load.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/spin14-sensors
+# Holds the socket for the shell extension, and the last known mode, from which a restart goes on.
+RuntimeDirectory=spin14-sensors
+RuntimeDirectoryPreserve=restart
+# The service leaves with 0 when a kernel driver has taken over.
+Restart=on-failure
+# Not less: iio-sensor-proxy comes and goes with our accelerometer, and systemd gives up on a
+# service that is started more than five times in ten seconds.
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

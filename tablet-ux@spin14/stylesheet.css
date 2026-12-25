@@ -1,0 +1,114 @@
+.tux-strip-row {
+  padding-right: 21px;
+  spacing: 14px;
+}
+.tux-strip-text {
+  font-size: 12px;
+  font-weight: bold;
+  font-feature-settings: "tnum";
+}
+.tux-strip-icon {
+  icon-size: 14px;
+}
+.tux-strip-battery {
+  spacing: 4px;
+}
+.tux-strip-button {
+  padding: 0 25px;
+}
+.tux-pill {
+  width: 128px;
+  height: 5px;
+  border-radius: 3px;
+  background-color: #ffffff; /* like everything on the strip: see ink.js */
+}
+/* the same once more, small, under the icon of the app in front */
+.tux-mark {
+  border-radius: 1.2px;
+  background-color: #ffffff;
+}
+.tux-strip-row > * {
+  color: #ffffff;
+}
+
+/* the keyboard in tablet mode */
+#keyboard.tux-keyboard {
+  background-color: #222226;
+  padding: 4px 3px;
+}
+.tux-keyboard .word-suggestions {
+  padding: 2px 12px;
+  min-height: 36px;
+  spacing: 8px;
+  font-size: 16px;
+}
+.tux-keyboard .word-suggestions StButton {
+  padding: 4px 18px;
+}
+.tux-keyboard .key-container {
+  padding: 3px;
+}
+.tux-keyboard .keyboard-key {
+  font-size: 22px;
+  font-weight: 500;
+  border-radius: 9px;
+  color: #ffffff;
+  background-color: #4e4e55;
+  box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.35);
+}
+.tux-keyboard .keyboard-key:hover {
+  background-color: #4e4e55;
+}
+.tux-keyboard .keyboard-key:active,
+.tux-keyboard .keyboard-key:active:hover {
+  background-color: #85858f;
+}
+.tux-keyboard .keyboard-key.default-key,
+.tux-keyboard .keyboard-key.default-key:hover {
+  font-size: 16px;
+  background-color: #38383f;
+}
+.tux-keyboard .keyboard-key.default-key:active,
+.tux-keyboard .keyboard-key.default-key:active:hover {
+  background-color: #6a6a74;
+}
+.tux-keyboard .keyboard-key.tux-space {
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.5);
+}
+.tux-keyboard .keyboard-key.default-key.tux-on,
+.tux-keyboard .keyboard-key.default-key.tux-on:hover {
+  color: #222226;
+  background-color: #e6e6ea;
+}
+.tux-keyboard .keyboard-key.default-key:latched,
+.tux-keyboard .keyboard-key.default-key.tux-on:latched {
+  color: #ffffff;
+  background-color: -st-accent-color;
+}
+.tux-keyboard .keyboard-key StIcon {
+  icon-size: 22px;
+}
+/* emoji are pictures, not keys; the buttons below them are keys, but do not type */
+.tux-keyboard .emoji-panel .keyboard-key,
+.tux-keyboard .emoji-panel .keyboard-key:hover {
+  background-color: #38383f;
+}
+.tux-keyboard .emoji-panel .keyboard-key:latched {
+  background-color: -st-accent-color;
+}
+.tux-keyboard .emoji-page .keyboard-key,
+.tux-keyboard .emoji-page .keyboard-key:hover {
+  font-size: 30px;
+  background-color: transparent;
+  box-shadow: none;
+}
+.tux-keyboard .emoji-page .keyboard-key:active,
+.tux-keyboard .emoji-page .keyboard-key:active:hover {
+  background-color: #4e4e55;
+}
+.keyboard-subkeys-boxpointer .keyboard-key:active,
+.keyboard-subkeys-boxpointer .keyboard-key:active:hover {
+  color: #ffffff;
+  background-color: -st-accent-color;
+}
