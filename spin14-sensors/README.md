@@ -24,6 +24,8 @@ sudo spin14-sensors/install.sh
 
 The installer copies the program to `/usr/local/sbin`, the unit to `/etc/systemd/system`, and a file to `/etc/modules-load.d` that loads the kernel modules `i2c-dev` and `uinput` at boot. It refuses to run on any other model. The new program has to read both sensors before anything is replaced, and if something does not work in the end, the former state is put back. Where SELinux is in use, it also looks at the labels of a few system folders, because iio-sensor-proxy may not start if they are wrong. It does not change them, but tells you the command.
 
+The service has to be root, because nobody else may open these devices. systemd takes everything else away from it: it has no network and sees no home folders, it can write only to its own folder in `/run`, and of all devices it may open just the I²C buses and `uinput`.
+
 After `git pull`, do the same again. To remove everything:
 
 ```bash

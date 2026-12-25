@@ -15,5 +15,33 @@ Restart=on-failure
 # service that is started more than five times in ten seconds.
 RestartSec=3
 
+# It is root because of the two kinds of devices below, and gets nothing of the computer but these.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=char-i2c rw
+DeviceAllow=/dev/uinput rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# The socket is a file, so it needs no network.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+# Still readable: /sys tells which bus the sensors are on, /proc/acpi whether the lid is closed.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
 [Install]
 WantedBy=multi-user.target
