@@ -3,8 +3,8 @@
 // The time and the battery are those of the taskbar: as it is pulled out they grow with the finger and take their
 // places in it. When they have nearly arrived the rest comes out of them, in its own time: the date out of the time,
 // the language of the keys out of the date, the other signs (sound, wifi, …) out of the battery. The key leaves the
-// screen meanwhile, and the button for all apps grows in its place. When the taskbar goes, all of it goes back the
-// same way.
+// screen meanwhile, and on the same clock the button for all apps comes in from where it has gone: the two ends mirror
+// each other. When the taskbar goes, all of it goes back the same way.
 //
 // The scene that changes the mode (grow.js) uses a StatusFlight, beside the Flight of the small icons and just like it.
 // After `status.appear()` it is made while the strip is there; `rehearse(there, bar)` tells it what `taskbar.status`
@@ -23,10 +23,10 @@ import {JOINED, STRIP_HEIGHT} from './strip.js';
 import {foot} from './taskbar.js';
 
 const REVEAL_MS = 250;
-const GONE = 0.5;               // how far the taskbar is out when the key has left the screen
+const GONE = 0.5;               // how far the taskbar is out when the key has left the screen...
 const NEAR = 0.9;               // how far it is out when what flies has nearly arrived: then the rest comes out of it...
 const OUT_MS = 400;             // ...in this time, for the whole way of the finger is over in 50 ms...
-const IN = 0.4;                 // ...and goes in again with the finger: by here all of it is in
+                                // ...and goes in again with the finger: all of it is in at GONE, before the key is back
 const LATE = 0.75;              // the same in the scene that changes the mode, whose end is slow enough for it
 const SMALL = 0.4;              // of its size in the taskbar an app icon has on the strip, see minis.js
 const SPECK = 10;               // px; less of a letter or a sign is only a speck, and comes softly
@@ -174,9 +174,15 @@ class Row {
         });
         if (p > 0 && all) {     // in the row of the app icons, and as large as they are just now
             const scale = lerp(SMALL, 1, t);
+            let x = all.x - left + all.width * (1 - scale) / 2, seen = (p - GONE) / (1 - GONE) * 2;
+            // At the left end it comes in from where the key has gone, as the others come out on the right.
+            if (all.x - left < all.width) {
+                x = lerp(-all.width * scale, x, smooth(told));
+                seen = (x + all.width * scale) / SPECK;
+            }
             this._clone(all.actor).set({
-                scale_x: scale, scale_y: scale, opacity: 255 * clamp((p - GONE) / (1 - GONE) * 2, 0.01, 1),
-                translation_x: all.x - left + all.width * (1 - scale) / 2, translation_y: lerp(height - STRIP_HEIGHT / 2, all.y - top + all.foot, t) - all.foot * scale,
+                scale_x: scale, scale_y: scale, opacity: 255 * clamp(seen, 0.01, 1),
+                translation_x: x, translation_y: lerp(height - STRIP_HEIGHT / 2, all.y - top + all.foot, t) - all.foot * scale,
             });
         }
         for (const [k, clone] of this._clones) {
@@ -330,7 +336,7 @@ export class Status extends Row {
     _tell() {
         const {_p: p, _host: {strip: {actor}}} = this;
         this._told = p >= NEAR && !(actor.visible && St.Settings.get().enable_animations) ? 1
-            : Math.min(this._told, clamp((p - IN) / (NEAR - IN), 0, 1));
+            : Math.min(this._told, clamp((p - GONE) / (NEAR - GONE), 0, 1));
         if (p < NEAR || this._told === 1) {
             this._hold();
             return;

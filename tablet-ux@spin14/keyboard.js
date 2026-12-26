@@ -11,13 +11,15 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Keyboard} from 'resource:///org/gnome/shell/ui/keyboard.js';
 
 import {Caret} from './caret.js';
-import {Keys} from './keys.js';
+import {held, Keys} from './keys.js';
+import {Backdrop, Part, Raise, remember, remembered, Resize} from './part.js';
 import {Elsewhere} from './picture.js';
 import {Drift, Rise, ROOM} from './rise.js';
 import {clamp, lerp, now} from './scene.js';
 import {STRIP_HEIGHT} from './strip.js';
 
 const HEIGHT = 320;             // px: 5 rows of 12 mm keys
+const HALVES_HEIGHT = 288;      // px: in two halves there are 4 rows of them
 const SUGGESTIONS = 40;         // px on top of them, for input methods that have any
 const STEP = 8;                 // the windows change by a multiple of this: whole pixels at any scale
 const [LOOK_EVERY_MS, LOOK_MAX_MS] = [12, 360];     // after a tap; apps differ in how long they take
@@ -55,6 +57,12 @@ export class Board {
         this._caret = new Caret(host, () => !this._onWindow && !!Main.keyboard.visible, () => this._keepInSight(),
             () => this._active && this._leaveSoon());
         this._keys = new Keys(() => this._caret.inX11);
+        const {halves, lying, standing} = remembered();
+        this._keys.halves = !!halves;
+        // px the halves are above the corners. Standing, the thumbs of the one who holds it rest higher.
+        this._heights = {lying: Number(lying) || 0, standing: Number(standing ?? 64) || 0};
+        this._keys.onHalves = () => (this.halves = !this.halves);
+        this._part = this._resizing = null;     // on the way from one kind to the other, and the windows with it
         this._hook(host.injections);
     }
 
@@ -64,6 +72,7 @@ export class Board {
         this._watched?.disconnectObject(this);
         if (this._keyboard)
             this._keys.forget(this._keyboard);
+        this._undress(this._keyboard);
         this._host = null;
     }
 
@@ -89,6 +98,191 @@ export class Board {
             end = next;
             return cut;
         })];
+    }
+
+    // ---------- in two halves ----------
+    get halves() {
+        return this._keys.halves;
+    }
+
+    set halves(on) {
+        this._switch(!!on)?.go(1);
+    }
+
+    // Goes over to the other kind of keyboard: at once if nobody can see it, or else returns the movement.
+    _switch(halves) {
+        this._endPart();
+        if (halves === this._keys.halves)
+            return null;
+        const kb = this._keyboard;
+        this._resizing?.drop();     // it was on its way to the other height
+        if (!this._active || !kb?._keyboardVisible || kb._emojiActive || this._rise || this._covered) {
+            this._keys.halves = halves;
+            remember({halves});
+            if (this._active && kb) {
+                this._build(kb);
+                if (this._raised)
+                    this._arrange(true);
+            }
+            return null;
+        }
+        return this._part = new Part({
+            kb, halves,
+            backdrop: kb.tuxBackdrop,
+            held: this._raised && !this._kept,      // the windows make room, and get another size for it
+            build: on => {
+                this._keys.halves = on;
+                this._build(kb);
+            },
+            aim: () => {
+                remember({halves});
+                this._resize(kb, this._part.from, this._part.height);
+            },
+            done: () => this._endPart(),
+        });
+    }
+
+    // Is the screen behind a picture, so that nobody would see the keys move? Our own resize does not count.
+    get _covered() {
+        const {scene} = this._host;
+        return !!scene && !scene.dropped && scene !== this._resizing;
+    }
+
+    // Shows the keys of the kind that is chosen now, at once.
+    _build(kb) {
+        this._building = true;
+        kb._updateKeys();
+        kb._relayout();
+        this._building = false;
+        if (kb._keyboardVisible && !this._rise)
+            kb.translation_y = -kb.height;
+    }
+
+    // A movement is over, or something else is about to happen: it is where it was going to, or, if the
+    // fingers had not let it go yet, back where it came from. rebuild: false if the keys are being made anew.
+    _endPart(rebuild = true) {
+        const part = this._part, kb = this._keyboard;
+        if (!part)
+            return;
+        this._part = null;
+        part.stop();
+        if (part.undone) {
+            this._keys.halves = !part.halves;
+            if (rebuild)
+                this._build(kb);
+        }
+        if (kb.tuxBackdrop)
+            this._dress(kb);
+    }
+
+    // Two fingers that move apart on the keyboard pull it into halves, and towards each other join it;
+    // returns what does that, if this is one of those.
+    _pull(apart, fingers) {
+        const kb = this._keyboard, {x, width} = Main.layoutManager.primaryMonitor, middle = x + width / 2;
+        const halves = this._part?.to === 0 ? !this._part.halves : this._keys.halves;      // what it is about to be
+        if (apart === halves || this._rise || this._covered || !kb._keyboardVisible ||
+            kb._keyboardController.purpose === TERMINAL)
+            return null;
+        const [left, right] = fingers[0].x0 < fingers[1].x0 ? fingers : [fingers[1], fingers[0]];
+        if (!apart && !(left.x0 < middle && right.x0 > middle))
+            return null;
+        return () => this._switch(apart)?.lead(fingers);
+    }
+
+    // Two thumbs that move up or down together on the halves carry them there; returns what does that, if
+    // this is one of those.
+    _raise(up, fingers) {
+        const kb = this._keyboard, {x, width} = Main.layoutManager.primaryMonitor, middle = x + width / 2;
+        if (this._rise || this._covered || !kb._keyboardVisible || kb._emojiActive || !this._keys.split(kb) ||
+            !fingers.some(f => f.x0 < middle) || !fingers.some(f => f.x0 >= middle))
+            return null;
+        const from = this._keys.raised, most = this._most(kb);
+        if (up ? from >= most : from <= 0)
+            return () => {};        // nowhere to go, but two thumbs that do this do not mean to type
+        return () => {
+            this._endPart();
+            this._resizing?.drop();
+            this._part = new Raise({
+                kb, from, most,
+                backdrop: kb.tuxBackdrop,
+                held: this._raised && !this._kept,
+                aim: to => {
+                    if (to === from)
+                        return;
+                    const before = kb.height;
+                    this._heights[held()] = to;
+                    remember({[held()]: to});
+                    kb._relayout();
+                    kb.translation_y = -kb.height;
+                    this._resize(kb, before, kb.height);
+                },
+                done: () => this._endPart(),
+            });
+            this._part.lead(fingers);
+        };
+    }
+
+    // How high the halves can be: the keyboard takes half of the screen at most.
+    _most(kb) {
+        const room = Main.layoutManager.keyboardMonitor.height / 2 - HALVES_HEIGHT -
+            (kb._suggestions?.visible ? SUGGESTIONS : 0);
+        return Math.max(0, Math.floor(room / STEP) * STEP);
+    }
+
+    // The keyboard gets another height while it is open, and the windows with it: once, behind their picture.
+    _resize(kb, from, to) {
+        const {strip, dock, instantly} = this._host;
+        if (!this._raised || from === to)
+            return;
+        if (this._kept || instantly || this._covered || !this._pushes) {
+            this._arrange(true);
+            return;
+        }
+        const {keyboardBox} = Main.layoutManager, backdrop = kb.tuxBackdrop;
+        keyboardBox.opacity = 0;        // the first picture is of the windows, without what the fingers have pulled up
+        dock.putAway();
+        const resize = this._resizing = this._host.open(() => new Resize({
+            from, to, backdrop, ground: strip.color,
+            change: tall => {
+                this._askedAt = now();
+                strip.reserve(tall ? Math.max(from, to) : Math.min(from, to));
+                this._moveFloating(false);
+                this._moveFloating(true);
+            },
+        }));
+        keyboardBox.opacity = 255;
+        resize.finished.then(() => {
+            if (this._resizing !== resize)
+                return;
+            this._resizing = null;
+            if (kb.tuxBackdrop === backdrop && !this._part)
+                backdrop.tall = 0;
+        });
+        resize.run().catch(e => {
+            console.error('tablet-ux: keyboard:', e);
+            resize.drop();
+        });
+    }
+
+    // The backdrop of the halves, as it is at rest.
+    _dress(kb) {
+        if (!kb.tuxBackdrop) {
+            kb.tuxBackdrop = new Backdrop(this._host.strip);
+            kb.insert_child_at_index(kb.tuxBackdrop, 0);
+            kb.tuxPull = (apart, fingers) => this._pull(apart, fingers);
+            kb.tuxRaise = (up, fingers) => this._raise(up, fingers);
+        }
+        kb.tuxBackdrop.visible = this._keys.split(kb);
+        kb.tuxBackdrop.split = 1;
+        kb.tuxBackdrop.raise = this._keys.split(kb) ? this._keys.raised : 0;
+        if (!this._resizing)
+            kb.tuxBackdrop.tall = 0;
+    }
+
+    _undress(kb) {
+        kb?.tuxBackdrop?.destroy();
+        if (kb)
+            kb.tuxBackdrop = kb.tuxPull = kb.tuxRaise = null;
     }
 
     // ---------- tablet mode ----------
@@ -124,6 +318,7 @@ export class Board {
         if (!this._active)
             return;
         const {_keyboard: kb} = this;
+        this._endPart();
         this._stopLooking();
         this._stay();
         this._notNow();
@@ -183,6 +378,7 @@ export class Board {
         if (!kb)
             return;
         if (!this._active) {
+            this._undress(kb);
             this._keys.giveBack(kb);
             kb.remove_style_class_name('tux-keyboard');
         }
@@ -201,6 +397,7 @@ export class Board {
             original.call(this);
             // GNOME 51 forgets this one: a keyboard that is gone would go on answering to every text field
             this.connect('destroy', () => {
+                this.tuxBackdrop = null;            // it goes with its parent
                 if (this._surroundingTextId)
                     Main.inputMethod.disconnect(this._surroundingTextId);
                 this._surroundingTextId = 0;
@@ -214,8 +411,23 @@ export class Board {
         });
         inTablet('_updateLayout', function (original, group, purpose) {
             this.add_style_class_name('tux-keyboard');
+            if (!board._building)
+                board._endPart(false);
+            const height = this.height;
             if (!board._keys.show(this, group, purpose))
                 original(group, purpose);
+            if (board._part)
+                return;
+            board._dress(this);
+            // a terminal or a pad has no halves: then the keyboard is of the other height
+            if (!board._building && this._keyboardVisible && this._aspectContainer) {
+                this._relayout();
+                if (this.height !== height && !board._rise) {
+                    this.translation_y = -this.height;
+                    if (board._raised)
+                        board._arrange(true);
+                }
+            }
         });
         // GNOME 51 looks at a purpose it never sets, and so has no key for emoji any more
         inTablet('_shouldShowEmoji', function () {
@@ -236,10 +448,18 @@ export class Board {
             const monitor = Main.layoutManager.keyboardMonitor;
             if (!monitor)
                 return original();
-            const wish = HEIGHT + (this._suggestions?.visible ? SUGGESTIONS : 0);
+            const split = board._keys.split(this), extra = this._suggestions?.visible ? SUGGESTIONS : 0;
+            const wish = (split ? HALVES_HEIGHT + board._heights[held()] : HEIGHT) + extra;
             const most = Math.min(wish, monitor.height / 2) - STRIP_HEIGHT;
             this.width = monitor.width;
             this.height = STRIP_HEIGHT + Math.floor(most / STEP) * STEP;
+            board._keys.raised = split ? Math.max(0, this.height - HALVES_HEIGHT - extra) : 0;
+            if (this.tuxBackdrop)
+                this.tuxBackdrop.raise = board._keys.raised;
+            this._currentLayout?.get_children().forEach(page => page.queue_relayout());
+            // the screen has been turned, and the halves are not as high as they were
+            if (this._keyboardVisible && this.translation_y && !board._rise && !this.get_transition('translation_y'))
+                this.translation_y = -this.height;
         });
         inTablet('open', function (original) {
             board._stay();
@@ -362,6 +582,11 @@ export class Board {
         this._asked = 0;
     }
 
+    /** Is there a text field that has the focus? */
+    get typing() {
+        return this._hasText;
+    }
+
     // Is there a text field that has the focus, in an app or in the shell?
     get _hasText() {
         return global.stage.key_focus instanceof Clutter.Text || this._caret.inField;
@@ -400,6 +625,7 @@ export class Board {
         // GNOME may still have been about to close one that it has taken away
         if (kb !== this._keyboard || kb._keyboardVisible === up)
             return;
+        this._endPart();
         this._creep?.drop();
         kb.remove_all_transitions();
         if (up && !this._shown) {
@@ -431,6 +657,10 @@ export class Board {
             return;
         this._watched = kb;
         kb.connectObject('destroy', () => {
+            this._part?.halt();
+            if (this._part?.undone)
+                this._keys.halves = !this._part.halves;
+            this._part = null;
             this._watched = null;
             this._stopMoving();
             this._finishClosing(null);
@@ -438,6 +668,7 @@ export class Board {
     }
 
     _stopMoving() {
+        this._endPart();
         this._creep?.drop();
         this._rise?.drop();
     }
@@ -455,7 +686,9 @@ export class Board {
         if (!window || window.is_fullscreen())
             return !!window;
         const [, , least] = window.get_min_size(), seen = this._habits.get(window)?.hides.get(window.title);
-        return (window.is_maximized() && least > this._top) ||
+        // lying, a half is as tall as the full screen
+        const tall = window.is_maximized() || !this._host.pairs.upright && !!this._host.pairs.where(window);
+        return (tall && least > this._top) ||
             (!!seen && now() - seen < ms && this._needed() > 0);
     }
 
@@ -581,7 +814,7 @@ export class Board {
             else
                 this._host.dock.raise(this._panned);
             if (where)
-                this._caret.follow(place, where);
+                this._caret.follow(place, where, rise.stacked);
             if (!shown)
                 this._finishClosing(kb);
         });

@@ -1,6 +1,7 @@
 // The open apps: small icons at the left end of the strip, and under the one in front a small mark, which runs
-// to the next one when that comes. They are the icons of the taskbar: as it is pulled out they grow with the
-// finger and take their places in it, and when it goes they come back out of it.
+// to the next one when that comes. Two that share the screen stand close together, and while both are seen the
+// mark reaches under both. They are the icons of the taskbar: as it is pulled out they grow with the finger and
+// take their places in it, and when it goes they come back out of it.
 import Clutter from 'gi://Clutter';
 import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
@@ -14,6 +15,7 @@ import {clamp, hush, lerp, now, Spring} from './scene.js';
 const PICTURE = 40;             // px, the icons are made as large as in the taskbar
 const SIZE = 16;
 const PITCH = 28;               // from one to the next; less if there are too many
+const PAIRED = 22;              // and from the first of a pair to the second
 const MARK = 2.4;               // px, half as high as the large pill, and as much is below it
 const INSET = 3.2;              // so much narrower than the icon it is on either side: a pill, not a line
 const OVER = 0.8;               // px between the mark and the icon, whose picture has some air of its own
@@ -34,11 +36,11 @@ const still = spring => Math.abs(spring.at - spring.to) < REST && Math.abs(sprin
 const jump = (spring, at) => Object.assign(spring, {at, to: at, speed: 0});
 
 export class Minis {
-    /** host: {strip, taskbar, touches}, see extension.js */
+    /** host: {strip, taskbar, touches, pairs}, see extension.js */
     constructor(host) {
         this._host = host;
-        this._items = [];           // {key, app, windows, icon, x, size, light: springs, wait: ms, gone}
-        this._front = null;         // the item under which the mark is
+        this._items = [];           // {key, app, windows, icon, x, size, light: springs, wait: ms, gone, close}
+        this._front = null;         // the item of the app that has the focus
         this._p = 0;                // how far the taskbar is out
         this._borrowed = new Map(); // actors of the taskbar whose place is taken while they are on the way: how
         this._shown = this._revealed = false;
@@ -75,6 +77,7 @@ export class Minis {
         Shell.AppSystem.get_default().connectObject('app-state-changed', later, 'installed-changed', later, this);
         global.settings.connectObject('changed::favorite-apps', later, this);
         this._host.touches.connectObject('rest', later, this);
+        this._host.pairs.connectObject('changed', later, this);
         this._host.strip.actor.connectObject('notify::visible', () => this._look(), this);
         this._over(this._host.strip.actor);
         this.sync();
@@ -86,7 +89,7 @@ export class Minis {
             return;
         this._shown = false;
         for (const source of [global.display, global.window_manager, Shell.AppSystem.get_default(), global.settings,
-            this._host.touches, this._host.strip.actor])
+            this._host.touches, this._host.pairs, this._host.strip.actor])
             source?.disconnectObject(this);
         if (this._later)
             global.compositor.get_laters().remove(this._later);
@@ -135,26 +138,45 @@ export class Minis {
             return Object.assign(item, {windows, gone: false, light: Object.assign(item.light, {to: here ? 1 : ASLEEP})});
         });
         // what is gone stays where it was until it cannot be seen any more
+        const row = this._together(items);
         old.forEach((item, i) => {
-            if (!items.includes(item))
-                items.splice(i, 0, Object.assign(item, {gone: true}));
+            if (!row.includes(item))
+                row.splice(i, 0, Object.assign(item, {gone: true, close: false}));
         });
-        this._items = items;
-        const {start, pitch} = this._row;
-        let place = 0;
-        for (const item of items) {
-            const x = this._snap(start + place * pitch);
+        this._items = row;
+        const {start, narrow} = this._row;
+        let next = start;           // where the one after would come
+        for (const item of row) {
+            const at = next - (item.close ? (PITCH - PAIRED) * narrow : 0), x = this._snap(at);
             if (item.fresh)
                 jump(item.x, x);
             item.fresh = false;
             item.x.to = x;
             item.size.to = item.gone || !this._revealed ? 0 : 1;
-            place += item.gone ? 0 : 1;
+            next = item.gone ? next : at + PITCH * narrow;
         }
-        const {focus_window: focus} = global.display;
         if (!this._led)
-            this._point(focus ? this._find(focus) : null);
+            this._point();
         this._run();
+    }
+
+    // The two of a pair stand together, the left or upper one first, where the earlier one of them comes. Two
+    // windows that have one icon do not move it.
+    _together(items) {
+        const {pairs} = this._host, row = [];
+        for (const item of items) {
+            if (row.includes(item))
+                continue;
+            const pair = item.windows.map(w => pairs.of(w)).find(p => p);
+            const two = pair ? [pair.first, pair.second].map(w => this._find(w, items)) : [];
+            // one of them may stand already, with another of its windows in another pair
+            const come = [...new Set([...two, item])].filter(i => i && !row.includes(i));
+            come.forEach((i, k) => (i.close = k > 0 && two.includes(i) && two.includes(come[k - 1])));
+            row.push(...come);
+            // one that leaves its place in the order of the taskbar passes over the others
+            come.filter(i => i !== item).forEach(i => this.actor.set_child_below_sibling(i.icon, this._mark));
+        }
+        return row;
     }
 
     _make(key, app) {
@@ -176,9 +198,19 @@ export class Minis {
             picture.set_content_scaling_filters(filter, LINEAR);
     }
 
-    _find(window) {
-        return this._items.find(({windows, gone}) => !gone && windows.includes(root(window))) ??
-            this._items.find(({app, gone}) => !gone && app === Shell.WindowTracker.get_default().get_window_app(window)) ?? null;
+    _find(window, items = this._items) {
+        return items.find(({windows, gone}) => !gone && windows.includes(root(window))) ??
+            items.find(({app, gone}) => !gone && app === Shell.WindowTracker.get_default().get_window_app(window)) ?? null;
+    }
+
+    // The items of the windows of one stop, or of the one window there is.
+    _itemsOf(windows) {
+        return [windows].flat().filter(w => w).map(w => this._find(w)).filter(item => item);
+    }
+
+    /** Where the row ends, px from the left edge of the screen. */
+    get end() {
+        return Math.max(0, ...this._items.filter(i => !i.gone).map(i => i.x.to + SIZE));
     }
 
     /** Where it comes in the row, for a swipe from one to the next. */
@@ -188,36 +220,49 @@ export class Minis {
     }
 
     // ---------- the mark ----------
-    // The end that goes ahead is quicker than the other one: so it stretches, and gathers itself again.
-    _point(item) {
-        const [left, right] = this._ends;
-        this._front = item;
-        this._there.to = item && this._revealed ? 1 : 0;
-        if (!item)
-            return;
-        const x = item.x.to;
-        if (this._there.at < REST) {
-            jump(left, x);
-            jump(right, x + SIZE);
-        } else if (left.to !== x) {
-            [left.response, right.response] = x > left.to ? [SLOW, QUICK] : [QUICK, SLOW];
-        }
-        left.to = x;
-        right.to = x + SIZE;
+    // From where to where it reaches under these: from the left end of the one to the right end of the other.
+    _span(items, when) {
+        const xs = items.map(item => item.x[when]);
+        return [Math.min(...xs), Math.max(...xs) + SIZE];
     }
 
-    /** A finger is moving one app away and another one in, which may be none; t: how far, 0..1; step: 1 for the
-        one to the right, -1 to the left. Where there is none, the mark gives way as softly as the app does. */
-    between(here, there, t, step = 0) {
-        const from = this._find(here), to = there && this._find(there);
-        if (!from)
+    // Under what is seen: the window in front, or both of a pair. The end that goes ahead is quicker than the
+    // other one: so it stretches, and gathers itself again.
+    _point() {
+        const [left, right] = this._ends, {focus_window: focus} = global.display;
+        const seen = focus ? this._itemsOf(this._host.pairs.seen(focus)) : [];
+        this._front = focus ? this._find(focus) : null;
+        this._there.to = seen.length && this._revealed ? 1 : 0;
+        if (!seen.length)
             return;
-        // its middle goes just as far as the apps do, with one end ahead of it and the other one behind
-        const x0 = from.x.at, x1 = to?.x.at ?? x0 + (there ? 0 : step * PITCH), [left, right] = this._ends;
-        const first = t * (2 - t), last = t * t;
-        jump(left, lerp(x0, x1, x1 > x0 ? last : first));
-        jump(right, lerp(x0, x1, x1 > x0 ? first : last) + SIZE);
-        this._front = t < 1 ? from : to;
+        const [x0, x1] = this._span(seen, 'to');
+        if (this._there.at < REST) {
+            jump(left, x0);
+            jump(right, x1);
+        } else if (left.to !== x0 || right.to !== x1) {
+            [left.response, right.response] = x0 + x1 > left.to + right.to ? [SLOW, QUICK] : [QUICK, SLOW];
+        }
+        left.to = x0;
+        right.to = x1;
+    }
+
+    /** A finger is moving from one stop to the next; here, there: the window that is seen there, or the two, and
+        there may be none; t: how far, 0..1; step: 1 for the one to the right, -1 to the left. Where there is none,
+        the mark gives way as softly as the app does. */
+    between(here, there, t, step = 0) {
+        const from = this._itemsOf(here), to = this._itemsOf(there ?? []);
+        if (!from.length)
+            return;
+        const [a0, b0] = this._span(from, 'at'), [left, right] = this._ends;
+        const [a1, b1] = to.length ? this._span(to, 'at') : [a0, b0].map(x => x + (there ? 0 : step * PITCH));
+        // Its middle goes just as far as the apps do, with one end ahead of it and the other one behind. The less
+        // alike their ways are the less of that: an end that stays leaves the other one to go just as the finger does.
+        const d0 = a1 - a0, d1 = b1 - b0;
+        const apart = d0 * d1 > 0 ? t * (1 - t) * Math.min(d0 / d1, d1 / d0) * Math.sign(d0) : 0;
+        jump(left, a0 + d0 * (t - apart));
+        jump(right, b0 + d1 * (t + apart));
+        const stop = t < 1 ? from : to, focus = global.display.focus_window && this._find(global.display.focus_window);
+        this._front = stop.includes(focus) ? focus : stop[0] ?? null;
         this._led = [here, there, t, step];
         this._draw();
     }
@@ -372,11 +417,13 @@ export class Minis {
         cell.set({pivot_point: MIDDLE, scale_x: scale, scale_y: scale, translation_y: y});
     }
 
-    // Where the row begins, and how far one is from the next: up to the pill there has to be room.
+    // Where the row begins, and by how much it has to be narrower than it would like to be: up to the pill there
+    // has to be room.
     get _row() {
         const {width = 0} = Main.layoutManager.primaryMonitor ?? {}, {strip} = this._host, start = strip.margin;
-        const room = (width - strip.pill.width) / 2 - PITCH - start, n = this._items.filter(i => !i.gone).length;
-        return {start, pitch: Math.min(PITCH, room / Math.max(1, n))};
+        const room = (width - strip.pill.width) / 2 - PITCH - start, here = this._items.filter(i => !i.gone);
+        const long = here.length * PITCH - here.filter(i => i.close).length * (PITCH - PAIRED);
+        return {start, narrow: Math.min(1, room / Math.max(1, long))};
     }
 
     // To whole pixels of the panel.

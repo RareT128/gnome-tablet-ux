@@ -15,7 +15,7 @@ import St from 'gi://St';
 import {clamp, lerp} from './scene.js';
 
 export const FADE_MS = 200;
-const TURN = 0.461;             // the grey on which white can be read as well as black, 4.6 : 1
+export const TURN = 0.461;             // the grey on which white can be read as well as black, 4.6 : 1
 const CLEAR = [0.25, 0.85];     // up to here and from here on the ink need not be at its strongest
 const [WHITE, BLACK] = [0.9, 0.8];      // how strong it is there
 const SOFT = 1.5;               // px to either side of a border

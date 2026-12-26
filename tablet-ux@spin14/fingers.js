@@ -5,17 +5,26 @@
 //   * every spot belongs to some key, and a finger may slide from one letter to another;
 //   * a held key offers its variants, chosen by sliding; delete and the arrows repeat;
 //   * Shift answers as soon as it is touched, and may be held while another finger types;
-//   * sliding along the space bar moves the caret.
+//   * sliding along the space bar moves the caret;
+//   * two fingers that move apart sideways pull the keyboard into halves, and towards each other
+//     join it (part.js), and two that move up or down together carry the halves there. Then nothing is typed.
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 
 const HOLD_MS = 360;
+const POPUP_MS = 120;           // let go so soon after the variants have opened, nobody has read them
+const REST_MS = 800;            // a key that writes nothing and was held so long was only rested on
 const REPEAT_MS = 55;
 const SLACK = 8;                // px a finger may leave its key before the next one counts
 const AWAY = 48;                // px from its key means that it was not meant after all
+const EDGE = 12;                // px from a side of the screen: there the hands that hold it may touch
 const [CARET_AFTER, CARET_STEP] = [22, 11];     // px along the space bar
+const [PULL_PX, PULL_MS] = [40, 700];           // each of two fingers, sideways or up and down, within that time
+const STILL = 10;               // px a finger may move and still be a finger that types
+const WAIT_MS = 340;            // for so long a letter waits to see whether a second finger means to pull
 
 const later = (ms, fn) => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, fn);
+const now = () => GLib.get_monotonic_time() / 1000;
 
 export class Fingers {
     /**
@@ -61,11 +70,19 @@ export class Fingers {
 
     _begin(slot, x, y) {
         const shift = this._holdsShift;
-        this._down.forEach(finger => finger !== shift && this._end(finger, true));
-        const finger = {x0: x, y0: y, key: null, state: 'down', timer: 0};
+        const others = [...this._down.values()].filter(finger => finger !== shift && finger.state !== 'done');
+        // The two may be about to pull: the first one's letter must not be out yet, or the pull would type it.
+        if (others.length === 1 && this._mayWait(others[0], x, y))
+            this._wait(others[0]);
+        else
+            others.forEach(finger => this._end(finger, true));
+        const [, px] = this._kb.transform_stage_point(x, y);
+        const edge = px < EDGE || px > this._kb.width - EDGE;
+        const finger = {slot, x0: x, y0: y, x, y, t0: now(), edge, key: null, state: 'down', timer: 0, waits: false};
         this._down.set(slot, finger);
         const key = this._kb._currentPage.keyAt(x, y);
-        if (key?.role.action === 'shift' && !shift) {
+        // at the edge Shift waits to be let go, like other keys
+        if (key?.role.action === 'shift' && !shift && !edge) {
             finger.state = 'shift';
             this._onShift();
             return;
@@ -78,6 +95,62 @@ export class Fingers {
         } else {
             this._press(finger, key);
         }
+    }
+
+    // Only a letter that changes nothing for the next finger can wait: not one that Shift is over after, nor
+    // one that leads to another page, nor one that a Shift which follows would be taken back by.
+    _mayWait(finger, x, y) {
+        const {_kb: kb} = this, {key, state, waits} = finger;
+        return state === 'down' && !waits && !!(key?.role.char || key?.role.space) &&
+            (kb._latched || kb._currentPage === kb._layers.default) &&
+            kb._currentPage.keyAt(x, y)?.role.action !== 'shift';
+    }
+
+    // Its key is decided, as if it had been let go; it only goes out a moment later.
+    _wait(finger) {
+        this._stopWaiting(finger);
+        finger.waits = true;
+        finger.timer = later(WAIT_MS, () => {
+            finger.timer = 0;
+            if (![...this._down.values()].some(f => this._moved(f) > STILL))
+                this._end(finger, true);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // The fingers that wait were there first.
+    _flush(except) {
+        this._down.forEach(finger => finger !== except && finger.waits && this._end(finger, true));
+    }
+
+    _moved(finger) {
+        return Math.hypot(finger.x - finger.x0, finger.y - finger.y0);
+    }
+
+    // Two fingers that have moved far enough, sideways in opposite directions, or up or down together?
+    _pull() {
+        const fingers = [...this._down.values()], t = now();
+        // one that is moving the caret, or choosing among variants, is busy with that
+        const free = f => f.state !== 'caret' && f.state !== 'choose';
+        const [dx, dy] = [f => f.x - f.x0, f => f.y - f.y0];
+        const far = (f, along, across) => Math.abs(along(f)) >= PULL_PX && Math.abs(along(f)) > Math.abs(across(f));
+        for (const a of fingers) {
+            for (const b of fingers) {
+                if (a.x0 >= b.x0 || t - Math.max(a.t0, b.t0) > PULL_MS || !free(a) || !free(b))
+                    continue;
+                let go = null;
+                if (far(a, dx, dy) && far(b, dx, dy) && dx(a) * dx(b) < 0)
+                    go = this._kb.tuxPull?.(dx(a) < 0, [a, b]);
+                else if (far(a, dy, dx) && far(b, dy, dx) && dy(a) * dy(b) > 0)
+                    go = this._kb.tuxRaise?.(dy(a) < 0, [a, b]);
+                if (go) {
+                    this.drop();
+                    go();
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     get _holdsShift() {
@@ -105,6 +178,7 @@ export class Fingers {
 
     _letGo(finger) {
         this._stopWaiting(finger);
+        finger.waits = false;
         finger.key?.keyButton.remove_style_pseudo_class('active');
         if (finger.state === 'choose')
             finger.key?._hideSubkeys();
@@ -112,14 +186,19 @@ export class Fingers {
     }
 
     _move(finger, x, y) {
+        Object.assign(finger, {x, y});
+        if (this._pull())
+            return;
         const {key, state} = finger;
-        if (!key)
+        if (!key || finger.waits)
             return;
         if (state === 'choose') {
             this._choose(finger, x);
         } else if (state === 'caret') {
             this._moveCaret(finger, x);
-        } else if (state === 'down' && key.role.space && Math.abs(x - finger.x0) > CARET_AFTER) {
+        } else if (state === 'down' && key.role.space && Math.abs(x - finger.x0) > CARET_AFTER &&
+            // not while this may be one half of a pull
+            ![...this._down.values()].some(f => f !== finger && (f.waits || this._moved(f) > STILL))) {
             finger.state = 'caret';
             finger.from = finger.x0 + Math.sign(x - finger.x0) * CARET_AFTER;
             this._stopWaiting(finger);
@@ -129,7 +208,8 @@ export class Fingers {
             const next = away > SLACK ? key.role.page.keyAt(x, y) : key;
             if (next !== key && next?.role.char && key.role.char && key.role.page.visible)
                 this._press(finger, next);
-            else if (away > AWAY)
+            // one that began in the gap is far from its key at once: it has to have gone somewhere too
+            else if (away > AWAY && Math.hypot(x - finger.x0, y - finger.y0) > AWAY)
                 this._letGo(finger);
         }
     }
@@ -137,6 +217,11 @@ export class Fingers {
     // It has been held for a while.
     _hold(finger) {
         const {key} = finger, {action, repeat} = key.role;
+        if (finger.edge)
+            return this._letGo(finger);     // it lies there: only a tap counts at the edge
+        if (this._down.size > 1 && this._moved(finger) > STILL)
+            return;             // it is on its way, not held
+        this._flush(finger);
         if (action === 'delete' || action === 'language') {
             finger.state = 'held';
             key.emit('long-press');
@@ -148,6 +233,7 @@ export class Fingers {
             });
         } else if (key._extendedKeys.length) {
             finger.state = 'choose';
+            finger.opened = now();
             key._ensureExtendedKeysPopup();
             this._arrange(key);
             key._showSubkeys();
@@ -166,8 +252,9 @@ export class Fingers {
             menu.box.set_child_at_index(button, toTheRight ? i : 0);
             button.set_size(...key.keyButton.allocation.get_size());
         });
-        const first = 0.5 / buttons.length;
-        menu._arrowAlignment = toTheRight ? first : 1 - first;
+        // GNOME keeps the arrow well away from the corners: with the arrow at an end of the popup the
+        // first variant comes closest to being above the finger. A single one is just in the middle.
+        menu._arrowAlignment = buttons.length === 1 ? 0.5 : toTheRight ? 0 : 1;
     }
 
     // The variant that is nearest to the finger.
@@ -197,7 +284,10 @@ export class Fingers {
 
     /** meant: false if the system has taken the finger away. */
     _end(finger, meant) {
-        const {key, state, variant} = finger;
+        if (meant && !finger.waits)
+            this._flush(finger);
+        const {key, variant} = finger;
+        let {state} = finger;
         finger.state = 'done';
         if (state === 'shift' && finger.used) {
             this._kb._setLatched(false);
@@ -205,15 +295,21 @@ export class Fingers {
         }
         if (key && state === 'choose') {
             variant?.remove_style_pseudo_class('active');
-            if (meant)
+            if (meant && now() - finger.opened < POPUP_MS)
+                state = 'down';             // it is still the letter
+            else if (meant)
                 variant?.emit('clicked', 1);
             key._hideSubkeys();
         }
         this._letGo(finger);
         if (!key)
             return;
+        // The ball of a thumb that lies on ?123 or on Enter would be taken for a tap on it when the next key goes
+        // down. Ctrl and Alt of a terminal may well be held for long before the key they are for.
+        const {char, space, action} = key.role;
+        const tapped = meant && state === 'down' && (char || space || action === 'modifier' || now() - finger.t0 < REST_MS);
         // GNOME has to know that delete has been let go, however it ends
-        if ((meant && state === 'down') || (state === 'held' && key.role.action === 'delete')) {
+        if (tapped || (state === 'held' && key.role.action === 'delete')) {
             const click = () => key.keyButton.emit('clicked', 1);
             if (key.role.action === 'delete' || (key._keyval && !key.role.action))
                 this._inTurn(click);

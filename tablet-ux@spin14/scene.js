@@ -125,6 +125,7 @@ export function tell(kind, more, frames, shown = []) {
 }
 
 const BLACK = [0, 0, 0];
+const GROUND = [34, 34, 38];       // GNOME's dark, where windows that travel apart leave nothing
 
 class Dropped extends Error {}
 
@@ -207,6 +208,16 @@ export class Scene {
         return !this._cover;
     }
 
+    /** The half of the screen that a window of a pair is held in, or nothing; see extension.js. */
+    half() {
+        return null;
+    }
+
+    /** The two windows of a pair that share the screen now, or none. */
+    halves() {
+        return [];
+    }
+
     _photograph() {
         const [width, height] = [this._w, this._h];
         const picture = photograph(global.stage, {width, height});
@@ -287,6 +298,7 @@ export class Scene {
         this._changedAt = now();
         this._resized = new Set();
         this._windows ??= this._watchWindows();
+        this._stood ??= new Map(this.halves().map(w => [w, w.get_frame_rect()]));
         this._expected = await this._wait(change()) ?? [];
         this._mark('switch');
         const settled = await this._apps(this._patience);
@@ -362,7 +374,9 @@ export class Scene {
 
     // Nothing can be seen behind a window that fills the screen: an app there may be slow, or hang.
     _visible(windows) {
-        return windows.slice(Math.max(0, windows.findLastIndex(w => w.is_maximized() || w.is_fullscreen())));
+        const whole = windows.findLastIndex(w => w.is_maximized() || w.is_fullscreen());
+        const halves = windows.filter(w => this.half(w));       // two of them hide as much
+        return windows.slice(Math.max(0, whole, windows.indexOf(halves.at(-2))));
     }
 
     _watchWindows() {
@@ -393,10 +407,26 @@ export class Scene {
             if (this._expected.includes(w) && !this._resized.has(w))
                 return false;
             const room = w.is_fullscreen() ? global.display.get_monitor_geometry(w.get_monitor())
-                : w.is_maximized() ? w.get_work_area_current_monitor() : null;
+                : w.is_maximized() ? w.get_work_area_current_monitor() : this.half(w);
             const {width, height} = w.get_frame_rect();
             return !room || (Math.abs(width - room.width) <= 2 && Math.abs(height - room.height) <= 2);
         });
+    }
+
+    // Two apps that share the screen go each to its own new place: so each is compared with itself, and so is the
+    // strip below them. What opens up between them on the way is dark. null if that is not what is on the screen.
+    _apart(a, b) {
+        const windows = this.halves(), [p, q] = [this._before.parts, this._after.parts];
+        if (!this._delta || windows.length !== 2 || !windows.every(w => this._stood.has(w)) || p.length < 3 || q.length < 3)
+            return null;
+        const cut = ({scale}, {x, y, width, height}) => [x, y, x + width, y + height].map(v => Math.round(v / scale));
+        const below = (picture, y) => [0, Math.round(y / picture.scale), picture.w, picture.h];
+        const [was, is] = [windows.map(w => this._stood.get(w)), windows.map(w => w.get_frame_rect())];
+        this._cover.background_color = paint(GROUND);
+        return [
+            [cut(a, was[0]), cut(b, is[0])], [cut(a, was[1]), cut(b, is[1])],
+            [below(a, p.at(-2)), below(b, q.at(-2))],
+        ];
     }
 
     _match(a, b) {
@@ -410,7 +440,7 @@ export class Scene {
             [0, Math.round(p[i] / a.scale), a.w, Math.round(p[i + 1] / a.scale)],
             [0, Math.round(q[i] / b.scale), b.w, Math.round(q[i + 1] / b.scale)],
         ]);
-        const {cells, share} = match(a, b, a.scale, strips ? regions : undefined);
+        const {cells, share} = match(a, b, a.scale, this._apart(a, b) ?? (strips ? regions : undefined));
         this._log.same = `${Math.round(share * 100)} %`;
         return cells;
     }

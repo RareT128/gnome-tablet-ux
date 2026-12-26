@@ -27,6 +27,9 @@ jobs:
       - name: metadata.json
         run: python3 -m json.tool tablet-ux@spin14/metadata.json
 
+      - name: Schema of the settings
+        run: glib-compile-schemas --strict --dry-run tablet-ux@spin14/schemas
+
       - name: Tests of the extension
         run: node --test tests/*.test.js
 

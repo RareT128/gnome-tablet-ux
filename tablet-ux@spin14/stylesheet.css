@@ -16,6 +16,16 @@
 .tux-strip-button {
   padding: 0 25px;
 }
+/* where a window that is being carried would go: in the ink the strip has there, see snap.js */
+.tux-preview {
+  border-radius: 18px;
+  border: 1.5px solid rgba(255, 255, 255, 0.38);
+  background-color: rgba(255, 255, 255, 0.14);
+}
+.tux-preview.on-light {
+  border-color: rgba(0, 0, 0, 0.28);
+  background-color: rgba(0, 0, 0, 0.1);
+}
 .tux-pill {
   width: 128px;
   height: 5px;
@@ -34,7 +44,20 @@
 /* the keyboard in tablet mode */
 #keyboard.tux-keyboard {
   background-color: #222226;
-  padding: 4px 3px;
+  /* or it would melt into a dark app; the islands of the halves have the same line, see part.js */
+  border-top: 1px solid #414144;      /* opaque: the wallpaper is right behind it */
+  padding: 3px 3px 4px;
+}
+/* In two halves the keyboard paints nothing between them: the ground is what makes the islands.
+   The keys keep their own distance from the edges there, see keys.js. */
+#keyboard.tux-keyboard.tux-halves {
+  background-color: transparent;
+  border-top-width: 0;
+  padding: 0;
+}
+.tux-halves .emoji-panel,
+.tux-halves .word-suggestions {
+  background-color: #222226;
 }
 .tux-keyboard .word-suggestions {
   padding: 2px 12px;
@@ -55,6 +78,8 @@
   color: #ffffff;
   background-color: #4e4e55;
   box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.35);
+  /* a thumb covers the key for as long as it is pressed: it goes out slowly, to be seen afterwards */
+  transition-duration: 150ms;
 }
 .tux-keyboard .keyboard-key:hover {
   background-color: #4e4e55;
@@ -62,6 +87,7 @@
 .tux-keyboard .keyboard-key:active,
 .tux-keyboard .keyboard-key:active:hover {
   background-color: #85858f;
+  transition-duration: 0ms;
 }
 .tux-keyboard .keyboard-key.default-key,
 .tux-keyboard .keyboard-key.default-key:hover {
@@ -86,6 +112,10 @@
   color: #ffffff;
   background-color: -st-accent-color;
 }
+.tux-keyboard .tux-hint {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+}
 .tux-keyboard .keyboard-key StIcon {
   icon-size: 22px;
 }
@@ -107,8 +137,44 @@
 .tux-keyboard .emoji-page .keyboard-key:active:hover {
   background-color: #4e4e55;
 }
+/* or a single variant is stretched to the width of a menu */
+.keyboard-subkeys-boxpointer.popup-menu {
+  min-width: 0;
+}
 .keyboard-subkeys-boxpointer .keyboard-key:active,
 .keyboard-subkeys-boxpointer .keyboard-key:active:hover {
   color: #ffffff;
   background-color: -st-accent-color;
+}
+
+/* the other half while a partner is chosen, see chooser.js: its ground, the fade where the cards go on, and the names */
+.tux-chooser-ground {
+  background-color: #222226;
+}
+.tux-chooser-more {
+  background-gradient-direction: vertical;
+  background-gradient-start: rgba(34, 34, 38, 0);
+  background-gradient-end: #222226;
+}
+.tux-chooser-passed {
+  background-gradient-direction: vertical;
+  background-gradient-start: #222226;
+  background-gradient-end: rgba(34, 34, 38, 0);
+}
+.tux-chooser-name {
+  spacing: 8px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+/* the icon over the finger that winds through the apps, see scrub.js */
+.tux-scrub-plate {
+  padding: 11px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background-color: #222226;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+}
+.tux-scrub-icons {
+  spacing: 8px;
 }

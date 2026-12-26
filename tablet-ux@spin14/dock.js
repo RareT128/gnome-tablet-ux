@@ -2,7 +2,8 @@
 //
 //   up a little      the taskbar comes out, and the windows give way without being resized;
 //   up further       the window overview, following the finger. From there further: all apps;
-//   to the side      the app whose icon is next to this one's on that side;
+//   to the side      the next stop on that side: an app, or one or both of two that share the screen;
+//   along the pill   through all of them, see scrub.js;
 //   a tap            the taskbar; without one, the overview.
 //
 // The gesture listens on the whole stage, so it can start a little above the strip and everything
@@ -15,7 +16,9 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {collected, hush, isX11, tell} from './scene.js';
+import {Scrub} from './scrub.js';
 import {STRIP_HEIGHT} from './strip.js';
+import {Tour} from './tour.js';
 
 const ZONE_HEIGHT = 36;         // px from the bottom where a pull may start...
 const ZONE_SHARE = 0.5;         // ...in the middle half; beside it, on the strip only
@@ -24,7 +27,6 @@ const OVERVIEW_AFTER = 8;       // px past the taskbar the overview starts to op
 const OVERVIEW_SPAN = 240;      // ...and so many it takes for each of its states
 const OVERVIEW_LEAST = 70;      // less than this, however fast, was meant for the taskbar
 const HAIR = 1e-6;              // so far from a whole state it stays: there GNOME does what is to be done when nothing moves any more
-const GAP = 28;                 // px between two apps while they move aside
 const AHEAD_MS = 130;           // where the finger would get in this time is what was meant
 const REST_MS = 60;             // a finger that has stopped does not throw anything
 const REST_PX = 3;              // one that has gone less than this between two events was lying still...
@@ -39,7 +41,6 @@ const [FAST_MS, SLOW_MS] = [140, 280];
 const now = () => GLib.get_monotonic_time() / 1000;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const lerp = (a, b, t) => a + (b - a) * t;
-const root = window => window.find_root_ancestor();
 // GNOME 51 lets go of something twice if its overview opens over a dialog: so it is not made ready in advance then
 const dialogs = () => global.get_window_actors().some(actor => actor.meta_window?.get_transient_for());
 
@@ -80,8 +81,12 @@ export class Dock {
         pan.connect('cancel', () => this._end(true));
         global.stage.add_action_full('tablet-ux-pill', Clutter.EventPhase.CAPTURE, pan);
 
+        this._scrub = new Scrub(host, () => this._endTour(), () => pan.cancel());
         const tap = new Clutter.ClickGesture();
-        tap.connect('recognize', () => host.taskbar.height ? this.open(this._shown < 0.5) : Main.overview.toggle());
+        tap.connect('recognize', () => {
+            if (!this._scrub.tapped())
+                host.taskbar.height ? this.open(this._shown < 0.5) : Main.overview.toggle();
+        });
         host.strip.actor.add_action(tap);
 
         // over the windows, for apps that would get a touch in the wrong place: see _lift()
@@ -92,6 +97,7 @@ export class Dock {
 
     destroy() {
         this.leave();
+        this._scrub.destroy();
         global.stage.remove_action(this._pan);
         this._shield.destroy();
         this._host = null;
@@ -138,6 +144,8 @@ export class Dock {
         // a finger on the glass is somewhere else for us once the screen has been turned, without having moved
         global.backend.get_monitor_manager().connectObject('monitors-changing', () => {
             this._pan.cancel();
+            this._stop();
+            this._endTour({now: true});
             this._callOff();
             this._rehearse();
         }, this);
@@ -155,7 +163,7 @@ export class Dock {
         this._pan.enabled = false;
         this._pan.cancel();
         this._stop();
-        this._endTour();
+        this._endTour({now: true});
         this._sleep?.();
         this._rehearsal?.();
         this._callOff();
@@ -235,7 +243,14 @@ export class Dock {
         const workspace = global.workspace_manager.get_active_workspace();
         const windows = global.get_window_actors().map(a => a.meta_window).reverse()
             .filter(w => w.showing_on_its_workspace() && w.located_on_workspace(workspace));
-        const front = windows.findIndex(w => w.is_maximized() || w.is_fullscreen());
+        // what is behind one that fills the screen is not in sight, or behind two in different halves
+        const halves = new Set();
+        const front = windows.findIndex(w => {
+            const half = this._host.pairs.where(w);
+            if (half)
+                halves.add(`${half.x} ${half.y}`);
+            return w.is_maximized() || w.is_fullscreen() || halves.size > 1;
+        });
         return windows.slice(0, front + 1 || undefined).some(isX11);
     }
 
@@ -329,6 +344,7 @@ export class Dock {
         const {taskbar, strip} = this._host, edge = this._inZone(x, y);
         if (edge)
             this._wake();
+        this._scrub.down(x, y, this._shown === 0 && !Main.overview.visible && this._mayStart(x, y));
         if (this._ready)
             this._state.value = 0;      // it was being rehearsed
         if (this._mayStart(x, y) && !dialogs()) {
@@ -499,6 +515,7 @@ export class Dock {
 
     _begin() {
         this._stop();
+        this._host.chooser?.close({now: true});    // whatever is pulled, the chooser of a partner is in the way
         this._pulling = this._way;
         const [x, y] = this._delta;
         // everything would jump by the way that it took to tell what is meant, so that does not count
@@ -507,11 +524,15 @@ export class Dock {
         this._frames = [];
         this._said = {behind: 0, rest: 0, at: 0, jump: 0, gc: false};       // for the log, see _note()
         this._late = this._rested = 0;
-        this._host.strip.pill.ease({scale_x: 1.12, scale_y: 1.3, duration: 120});
+        if (this._pulling === 'aside' && this._scrub.take())
+            this._pulling = 'scrub';        // the pill is open, it shows the finger itself
+        else
+            this._host.strip.pill.ease({scale_x: 1.12, scale_y: 1.3, duration: 120});
         const {height} = this._host.taskbar;
         if (this._pulling === 'aside') {
             this._startTour();
-        } else {
+        } else if (this._pulling === 'up') {
+            this._endTour();        // what a swipe has left to do must not be in the way
             const state = Main.overview.visible ? this._state.value : 0;
             this._base = state > 0 ? this._overviewFrom + state * OVERVIEW_SPAN : this._shown * height;
             this._from = Math.round(state);
@@ -533,6 +554,10 @@ export class Dock {
             return;
         hush(HOLD_MS);
         const [x, y] = this._delta;
+        if (this._pulling === 'scrub') {
+            this._scrub.move(this._pan.get_begin_centroid_abs().x + x, -y);
+            return;
+        }
         const way = (this._pulling === 'aside' ? x : -y) - this._slop, same = way === this._samples.at(-1)?.[1];
         this._note(way);
         this._samples.push([now(), way]);
@@ -590,13 +615,19 @@ export class Dock {
         const way = this._pulling;
         if (!way)
             return;
+        if (way === 'scrub') {
+            this._pulling = null;
+            hush();
+            this._scrub.release(cancelled);
+            return;
+        }
         const speed = cancelled ? 0 : this._speed;
         hush(0);
         hush();         // until the first frame of what follows
         tell(way === 'aside' ? 'aside' : 'pull', this._said, this._frames);
         this._host.strip.pill.ease({scale_x: 1, scale_y: 1, duration: 160});
         if (way === 'aside') {
-            this._land(cancelled ? 0 : this._offset + speed * AHEAD_MS, speed);
+            this._land(cancelled ? 0 : (this._tour?.offset ?? 0) + speed * AHEAD_MS, speed);
             this._pulling = null;
             return;
         }
@@ -619,78 +650,31 @@ export class Dock {
         this.open(open, speed);
     }
 
-    // ---------- from app to app ----------
-    // They stand side by side as their icons do, so that the mark under these runs the way they come.
+    // ---------- from stop to stop ----------
+    // One swipe is one stop; what is seen on the way, and what it does to the windows, is in tour.js.
     _startTour() {
-        const workspace = global.workspace_manager.get_active_workspace(), {minis} = this._host;
-        // a dialog goes along with its window
-        const windows = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, workspace)
-            .filter(w => !w.minimized && !root(w).skip_taskbar)
-            .filter((w, i, all) => all.findIndex(other => root(other) === root(w)) === i);
-        const front = windows.find(w => w === global.display.focus_window) ?? windows[0];
-        const place = new Map(windows.map(w => [w, minis.indexOf(w)]));
-        windows.sort((v, w) => place.get(v) - place.get(w) || root(v).get_stable_sequence() - root(w).get_stable_sequence());
-        this._tour = {windows, at: Math.max(0, windows.indexOf(front))};
-        this._moved = new Map();        // every window actor we touch, with its opacity
-        for (const actor of global.get_window_actors()) {
-            if (actor.is_destroyed() || actor.meta_window.get_window_type() === Meta.WindowType.DESKTOP)
-                continue;
-            actor.remove_all_transitions();     // a window that is just opening is all there now
-            this._moved.set(actor, actor.opacity);
-            actor.connectObject('destroy', () => this._moved?.delete(actor), this);
-        }
-        this._offset = 0;
+        this._endTour();
+        this._tour = new Tour(this._host);
         this._aside(0);
     }
 
-    // The window at this step of the tour and everything that belongs to it.
-    _actorsAt(step) {
-        const window = this._tour.windows[this._tour.at + step];
-        return window ? [...this._moved.keys()].filter(a => a.meta_window && root(a.meta_window) === root(window)) : [];
-    }
-
     _aside(px) {
-        const {width} = Main.layoutManager.primaryMonitor;
-        const step = px > 0 ? -1 : 1;       // to the right comes the one that is to the left
-        const next = this._actorsAt(step), here = this._actorsAt(0);
-        this._offset = px;      // what the finger did: from there it goes back the same soft way
-        if (!next.length)
-            px = Math.sign(px) * width * 0.12 * (1 - 1 / (1 + Math.abs(px) / (width * 0.12)));
-        for (const [actor, opacity] of this._moved) {
-            const at = here.includes(actor) ? px : next.includes(actor) ? px + step * (width + GAP) : null;
-            actor.translation_x = at ?? 0;
-            actor.opacity = at === null ? 0 : opacity;
-        }
-        const {windows, at} = this._tour, there = next.length ? windows[at + step] : null;
-        this._host.strip.aside(px, there, px + step * (width + GAP));
-        if (windows[at])
-            this._host.minis.between(windows[at], there, Math.abs(px) / (width + GAP), step);
+        this._tour?.move(px);
     }
 
     _land(meant, speed) {
-        const {width} = Main.layoutManager.primaryMonitor;
-        const step = this._offset > 0 ? -1 : 1;
-        const go = this._actorsAt(step).length > 0 && meant * -step > width * 0.25;
-        const from = this._offset, to = go ? -step * (width + GAP) : 0;
+        const tour = this._tour;
+        if (!tour)
+            return;
+        const from = tour.offset, to = tour.landing(meant);
         const ms = clamp(speed ? 3 * Math.abs(to - from) / Math.abs(speed) : SLOW_MS + 60, FAST_MS + 40, SLOW_MS + 60);
-        this._animate(ms, t => this._aside(lerp(from, to, t)), () => {
-            const {_tour: tour} = this;
-            const window = go ? tour.windows[tour.at + step] : null;
-            this._endTour(window);
-            if (window?.get_compositor_private())       // it may have been closed meanwhile
-                Main.activateWindow(window);
-        }, 'landing');
+        this._animate(ms, t => this._aside(lerp(from, to, t)), () => tour.end(to), 'landing');
     }
 
-    _endTour(window = null) {
-        if (!this._moved)
-            return;
-        for (const [actor, opacity] of this._moved) {
-            actor.disconnectObject(this);
-            actor.set({translation_x: 0, opacity});
-        }
-        this._moved = null;
-        this._host.strip.settle(window);
-        this._host.minis.settle();
+    // At once; what has been on its way is at its end.
+    _endTour({now = false} = {}) {
+        this._tour?.drop();
+        this._tour = null;
+        this._scrub.stop({now});
     }
 }

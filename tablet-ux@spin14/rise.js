@@ -24,6 +24,8 @@ const NEAR = 3;                 // px from its place the live windows take over:
 const ABOVE_FIELD = 34;         // px over the caret where a guess cuts the window
 export const ROOM = 40;         // px between the middle of a text field and the keyboard
 
+const chunks = (list, n) => Array.from({length: list.length / n}, (_, i) => list.slice(i * n, i * n + n));
+
 /**
  * The apps get their new size at once, behind a picture of how they looked. Meanwhile the keyboard
  * has already started: the strip at the bottom is ours, and there is nothing to wait for. When the
@@ -123,6 +125,11 @@ export class Rise extends Scene {
         }
     }
 
+    /** Are there two apps one above the other, see _stacked()? */
+    get stacked() {
+        return !!this._stack;
+    }
+
     get _at() {
         return this._spring.at;
     }
@@ -139,10 +146,14 @@ export class Rise extends Scene {
             return;
         const [tall, low] = this._heights;
         const p = clamp((rise - this._floor) / (this._height - this._floor), 0, 1);
-        if (this._tall.visible)
+        if (!this._stack && this._tall.visible)
             layout(this._cells, 'tall', p, tall, low, this._tall.pieces);
-        if (this._low.visible)
+        if (!this._stack && this._low.visible)
             layout(this._cells, 'low', p, tall, low, this._low.pieces, !this._tall.visible);
+        if (this._stack) {
+            this._layOut('tall', p, this._tall);
+            this._layOut('low', p, this._low, !this._tall.visible);
+        }
         this._low.opacity = Math.round(255 * this._mix);
         this._cover.queue_redraw();
     }
@@ -170,10 +181,53 @@ export class Rise extends Scene {
     }
 
     _match(a, b) {
-        const {bands, share} = compare(...this._told ? [a, b] : [b, a], a.scale);
+        const [tall, low] = this._told ? [a, b] : [b, a];
+        this._stack = this._stacked(tall, low);
+        if (this._stack)
+            return this._stack;
+        const {bands, share} = compare(tall, low, a.scale);
         this._log.same = `${Math.round(share * 100)} %`;
         this._log.bands = bands.length;
         return bands;
+    }
+
+    // Two apps one above the other, as in a pair while the screen stands: both get lower, and the lower one moves up.
+    // Each is compared with itself. [{bands, tall: [y, height], low: [y, height]}], or null.
+    _stacked(tall, low) {
+        const windows = this.halves(), was = windows.map(w => this._stood.get(w)), is = windows.map(w => w.get_frame_rect());
+        const [from, to] = this._told ? [was, is] : [is, was];
+        if (windows.length !== 2 || !was.every(Boolean) || from[0].y === from[1].y || to.some((r, i) => r.height >= from[i].height))
+            return null;
+        const cut = ({dots, line, w, scale}, {y, height}) =>
+            ({dots: dots.subarray(Math.round(y / scale) * line), line, w, h: Math.round(height / scale)});
+        return from.map((r, i) => ({
+            bands: compare(cut(tall, r), cut(low, to[i]), tall.scale).bands,
+            tall: [r.y, r.height], low: [to[i].y, to[i].height],
+        }));
+    }
+
+    // Their pieces of one of the two pictures, each half where it is by now.
+    _layOut(which, p, actor, fill = false) {
+        if (!actor.visible)
+            return;
+        const {pieces: out} = actor;
+        out.length = 0;
+        for (const {bands, tall, low} of this._stack) {
+            const at = lerp(tall[0], low[0], p), own = which === 'tall' ? tall[0] : low[0];
+            for (const [x0, y0, x1, y1, u0, v0, u1, v1] of chunks(layout(bands, which, p, tall[1], low[1], [], fill), 8))
+                out.push(x0, y0 + at, x1, y1 + at, u0, v0 + own, u1, v1 + own);
+        }
+    }
+
+    // Where what was at (x, y) is in the other picture, toLow: in the low one; null if it cannot be seen there.
+    _followed(x, y, toLow) {
+        const [tall, low] = this._heights;
+        if (!this._stack)
+            return follow(this._cells, x, y, tall, low, toLow);
+        const half = this._stack.find(({tall: t, low: l}, i) => i || y < (toLow ? t[0] + t[1] : l[0] + l[1]));
+        const [from, to] = toLow ? [half.tall, half.low] : [half.low, half.tall];
+        const at = follow(half.bands, x, y - from[0], half.tall[1], half.low[1], toLow);
+        return at === null ? null : at + to[0];
     }
 
     // How far the windows have to go up for the text field to be seen: a page in a browser does not
@@ -182,10 +236,11 @@ export class Rise extends Scene {
     _missing() {
         const field = this._field(), told = this._says(), [tall, low] = this._heights;
         const middle = c => c.y + c.height / 2;
-        const news = told && !(field && Math.abs(middle(told) - middle(field)) < NEAR), at = news ? told : field;
+        // the lower one of two has moved before it has drawn itself lower: then what it tells is off by that
+        const news = told && !this._stack && !(field && Math.abs(middle(told) - middle(field)) < NEAR), at = news ? told : field;
         if (!at)
             return 0;
-        const y = news ? middle(told) : follow(this._cells, field.x, middle(field), tall, low, true) ?? low;
+        const y = news ? middle(told) : this._followed(field.x, middle(field), true) ?? low;
         return y + at.height / 2 <= low ? 0 : clamp(middle(at) + ROOM - low, 0, tall - low);
     }
 
@@ -196,6 +251,7 @@ export class Rise extends Scene {
         this._log.pan = Math.round(by);
         this._panned = true;
         if (!this._guessed) {           // or the guess fades into it
+            this._stack = null;
             this._cells = [{x0: 0, x1: w, top: 0, foot: 0, by, skip: [0, 0]}];
             this._low.hide();
         }
@@ -246,11 +302,9 @@ export class Rise extends Scene {
 
     /** Where something that was at (x, y) before is now; null if it is not known. */
     follow(x, y) {
-        const [tall, low] = this._heights;
         if (this._panned)
             return y;
-        return this._cells && !this._guessed && this._told === this._up
-            ? follow(this._cells, x, y, tall, low, this._h < this._h0) : null;
+        return this._cells && !this._guessed && this._told === this._up ? this._followed(x, y, this._h < this._h0) : null;
     }
 }
 

@@ -1,6 +1,7 @@
 // Puts the layouts of layouts.js into GNOME's keyboard. Its keys, its popups and its way of sending
 // text to the apps stay; the pages are ours, and what Shift, Caps and the language key do.
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import IBus from 'gi://IBus';
@@ -12,14 +13,32 @@ import {getInputSourceManager} from 'resource:///org/gnome/shell/ui/status/keybo
 import {Fingers} from './fingers.js';
 import {layoutFor} from './layouts.js';
 import {isX11} from './scene.js';
+import {STRIP_HEIGHT} from './strip.js';
 
 const DOUBLE_MS = 350;          // two taps on Shift within this time keep it on
 const GO_ON_MS = 200;           // after the first letter, before a held delete key takes more
 const {DIGITS, NUMBER, PHONE, EMAIL, URL, TERMINAL} = Clutter.InputContentPurpose;
 const ARROWS = new Set(['0xff51', '0xff52', '0xff53', '0xff54']);
 const KINDS = new Map([[EMAIL, 'email'], [URL, 'url'], [TERMINAL, 'terminal']]);
+// In halves: how wide a column is (11 mm lying; standing the thumbs do not get so far in), how far the keys
+// keep from the edges of the keyboard, and how far into the gap a touch is still meant for the key next to it.
+const COLUMN = {lying: 58, standing: 50};
+const EDGE = {side: 3, top: 4, foot: STRIP_HEIGHT};
+const REACH = 8;
+// Thumbs land lower than they mean to, and a touch counts as if it were so many px higher. The keys of the
+// last row that type nothing begin lower still: by a slip onto one the keyboard goes away, or a message.
+const [LOW, GUARD] = [5, 8];
 
 const now = () => GLib.get_monotonic_time() / 1000;
+
+/** How the screen is held now: 'lying' or 'standing'. */
+export function held() {
+    const {width, height} = Main.layoutManager.primaryMonitor;
+    return width > height ? 'lying' : 'standing';
+}
+
+/** How far a half reaches in from its edge of the screen, in px. */
+export const island = () => 6 * COLUMN[held()] + 2 * EDGE.side;
 
 // Text goes to the app in portions, and mutter hands them over when it has nothing better to do. A
 // portion that comes before that would take the place of the last one. Keys go another way: after a
@@ -111,11 +130,17 @@ function toggleDelete(enabled) {
 /** One level of a layout: keys in rows, each as wide as it says. Stands in for GNOME's KeyContainer. */
 const Page = GObject.registerClass(
 class TabletUXPage extends St.Widget {
-    _init() {
+    _init(keys) {
         super._init({x_expand: true, y_expand: true, visible: false});
+        this._keys = keys;
         this.shiftKeys = [];
         this._places = [];
         this._rows = this._columns = this._at = 0;
+        this._split = 0;        // the column where the right half begins, if the page is in halves
+    }
+
+    get split() {
+        return !!this._split;
     }
 
     appendRow() {
@@ -123,11 +148,19 @@ class TabletUXPage extends St.Widget {
         this._at = 0;
     }
 
-    appendKey(key, width = 1) {
+    appendKey(key, width = 1, _height, leftOffset) {
+        if (leftOffset)
+            this._split = this._at;
         this._places.push([key, this._rows - 1, this._at, width]);
         this._at += width;
         this._columns = Math.max(this._columns, this._at);
         this.add_child(key);
+    }
+
+    // What holding a key gives, small in its corner: nothing else would tell that holding does anything.
+    hint(key, text) {
+        key.tuxHint = new St.Label({style_class: 'tux-hint', text});
+        this.add_child(key.tuxHint);
     }
 
     getRatio() {
@@ -138,16 +171,44 @@ class TabletUXPage extends St.Widget {
     keyAt(x, y) {
         if (!this.visible)
             return null;        // the emoji are in front of it, and between those there are gaps
-        const [, px, py] = this.transform_stage_point(x, y), [w, h] = this.get_size();
-        const row = Math.min(this._rows - 1, Math.max(0, Math.floor(py / h * this._rows)));
-        const column = Math.min(this._columns - 0.01, Math.max(0, px / w * this._columns));
-        return this._places.find(([, r, at, width]) => r === row && column >= at && column < at + width)?.[0] ?? null;
+        const [, px, py] = this.transform_stage_point(x, y), [width, height] = this.get_size();
+        if (this._split && py > height - this._keys.raised)
+            return null;        // below the raised halves
+        const {side, top, w, h, gap} = this._measure(width, height);
+        let along = px - side, down = py - top;
+        if (this._split) {
+            const end = this._split * w;        // of the left half
+            const into = Math.min(along - end, end + gap - along), left = along < end + gap / 2;
+            if (into > REACH + w)
+                return null;
+            // Deeper beside a half, a thumb looks for what a real keyboard has there: the other half.
+            if (into > REACH)
+                along = left ? end + 1 : end - 1;
+            else
+                along = left ? Math.min(along, end - 1) : Math.max(along - gap, end + 1);
+            down -= LOW;
+        }
+        const column = Math.min(this._columns - 0.01, Math.max(0, along / w));
+        const row = y => Math.min(this._rows - 1, Math.max(0, Math.floor(y / h)));
+        const keyIn = n => this._places.find(([, r, at, width]) => r === n && column >= at && column < at + width)?.[0] ?? null;
+        const key = keyIn(row(down));
+        return this._split && row(down) === this._rows - 1 && key && !key.role.char && !key.role.space
+            ? keyIn(row(down - GUARD)) : key;
     }
 
     /** How far a point is from the place of a key. */
     distance(key, x, y) {
         const [, px, py] = this.transform_stage_point(x, y), box = key.get_allocation_box();
         return Math.max(box.x1 - px, px - box.x2, box.y1 - py, py - box.y2, 0);
+    }
+
+    // Where the keys are in a page of this size: all over it, or in two halves in the lower corners,
+    // and what is left of the width between them.
+    _measure(width, height) {
+        const {side, top, foot} = this._split ? {...EDGE, foot: EDGE.foot + this._keys.raised} : {side: 0, top: 0, foot: 0};
+        const free = width - 2 * side;
+        const w = this._split ? Math.min(COLUMN[held()], free / this._columns) : free / this._columns;
+        return {side, top, w, h: (height - top - foot) / this._rows, gap: free - this._columns * w};
     }
 
     vfunc_get_preferred_width() {
@@ -160,14 +221,21 @@ class TabletUXPage extends St.Widget {
 
     vfunc_allocate(box) {
         this.set_allocation(box);
-        const w = box.get_width() / this._columns, h = box.get_height() / this._rows;
+        const {side, top, w, h, gap} = this._measure(box.get_width(), box.get_height());
         const place = new Clutter.ActorBox();
         for (const [key, row, at, width] of this._places) {
-            place.x1 = Math.round(at * w);
-            place.x2 = Math.round((at + width) * w);
-            place.y1 = Math.round(row * h);
-            place.y2 = Math.round((row + 1) * h);
-            key.allocate(place);
+            const x = side + at * w + (this._split && at >= this._split ? gap : 0);
+            place.x1 = Math.round(x);
+            place.x2 = Math.round(x + width * w);
+            place.y1 = Math.round(top + row * h);
+            place.y2 = Math.round(top + (row + 1) * h);
+            // part.js may have it on its way from the other kind of keyboard
+            const box = this.between?.(key, place) ?? place;
+            key.allocate(box);
+            if (key.tuxHint) {
+                const [, , width, height] = key.tuxHint.get_preferred_size(), x2 = box.x2 - 8, y1 = box.y1 + 5;
+                key.tuxHint.allocate(new Clutter.ActorBox({x1: x2 - width, y1, x2, y2: y1 + height}));
+            }
         }
     }
 });
@@ -177,6 +245,14 @@ export class Keys {
     constructor(inX11) {
         this._inX11 = inX11;
         this._made = new WeakMap();     // what has been built for each keyboard; building takes a while
+        this.halves = false;            // the letters in two halves; counts at the next show()
+        this.raised = 0;                // px the halves are above the lower corners; the board says so
+        this.onHalves = () => {};       // the key that goes from one kind to the other has been pressed
+    }
+
+    /** Is what the keyboard shows now in halves? Pads, terminals and other languages never are. */
+    split(kb) {
+        return kb.has_style_class_name('tux-halves');
     }
 
     /** Is this a pad of digits, which should not be drawn out to the whole width? */
@@ -195,10 +271,11 @@ export class Keys {
         const several = Object.keys(sources.inputSources).length > 1;
         const name = several && (kind === 'text' || kind === 'terminal')
             ? sources.currentSource?.displayName.replace(/\s*\(.*\)/, '') ?? '' : '';
-        const id = [group, kind, emoji, name].join('|');
+        const {halves} = this;
+        const id = [group, kind, emoji, name, halves].join('|');
         const made = this._shelf(kb);
         if (!made.has(id)) {
-            const rows = layoutFor(group, kind, {name, emoji});
+            const rows = layoutFor(group, kind, {name, emoji, halves});
             made.set(id, rows && this._build(kb, rows));
         }
         const layout = made.get(id);
@@ -212,6 +289,8 @@ export class Keys {
         kb._layers = layout.levels;
         kb._modifierKeys = layout.modifiers;
         kb._emojiVisible = emoji;
+        if (layout.levels.default.split)
+            kb.add_style_class_name('tux-halves');
         return true;
     }
 
@@ -228,6 +307,7 @@ export class Keys {
     // Takes our layout out of the keyboard before GNOME can destroy it.
     _release(kb) {
         kb._keyboardController.toggleDelete(false);     // or it would go on for ever, in the next text field too
+        kb.remove_style_class_name('tux-halves');
         const ours = [...this._shelf(kb).values()].find(l => l && l.actor === kb._currentLayout);
         if (!ours)
             return;
@@ -278,13 +358,17 @@ export class Keys {
         const levels = {};
         const modifiers = kb._modifierKeys = new Map();
         for (const [level, keys] of Object.entries(rows)) {
-            const page = levels[level] = new Page();
+            const page = levels[level] = new Page(this);
             for (const row of keys) {
                 page.appendRow();
                 for (const model of row) {
-                    const space = model.strings?.[0] === ' ';
+                    const space = model.strings?.[0] === ' ', digit = model.strings?.[1];   // GNOME takes them out
                     kb._addRowKeys([model], page, true);
-                    this._setUp(kb, page, level, model, page.get_last_child(), space);
+                    const key = page.get_last_child();
+                    this._setUp(kb, page, level, model, key, space);
+                    // only in halves are there letters with a digit behind them
+                    if (row === keys[0] && /^\d$/.test(digit))
+                        page.hint(key, digit);
                 }
             }
             actor.add_child(page);
@@ -311,6 +395,13 @@ export class Keys {
                     Main.inputMethod.disconnect(kb._surroundingTextId);
                 kb._surroundingTextId = 0;
             });
+        }
+        if (action === 'halves') {
+            // our own picture: it lies beside this file, and no theme knows it
+            const file = Gio.File.new_for_uri(import.meta.url).get_parent().get_child(`${model.iconName}.svg`);
+            key.keyButton.child.gicon = new Gio.FileIcon({file});
+            // when the finger has been dealt with: the pages change under it
+            key.connect('released', () => Promise.resolve().then(() => this.onHalves()));
         }
         if (action === 'language') {
             key.connect('released', () => this._nextLanguage());

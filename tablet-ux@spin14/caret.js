@@ -223,9 +223,12 @@ export class Caret {
             this._known = {...found, y: told(found.y), t: now(), sure: true};
     }
 
-    /** The window looks different now. where(x, y): what was there before is at this y, or null. */
-    follow(before, where) {
-        if (!before || this._known !== before)
+    /**
+     * The window looks different now. where(x, y): what was there before is at this y, or null. anyway: whatever
+     * the app has said meanwhile, it was said before it had drawn itself anew in its new place.
+     */
+    follow(before, where, anyway = false) {
+        if (!before || !anyway && this._known !== before)
             return;                 // the app has told itself
         const y = where(before.x, before.y + before.height / 2);
         if (y !== null)

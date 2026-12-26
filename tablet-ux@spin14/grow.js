@@ -37,12 +37,14 @@ const Outline = GObject.registerClass(
 class TabletUXOutline extends Clutter.ShaderEffect {
     vfunc_get_static_snippet() {
         return Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, `
-            uniform vec2 size, from, to;
+            uniform vec2 size, from, to, from2, to2;
             uniform float radius, shade, density;
         `, `
-            vec2 at = cogl_tex_coord_in[0].xy * size - (from + to) / 2.0;
-            vec2 off = abs(at) - (to - from) / 2.0 + radius;
-            float d = length(max(off, 0.0)) + min(max(off.x, off.y), 0.0) - radius;
+            vec2 at = cogl_tex_coord_in[0].xy * size;
+            vec2 off = abs(at - (from + to) / 2.0) - (to - from) / 2.0 + radius;
+            vec2 off2 = abs(at - (from2 + to2) / 2.0) - (to2 - from2) / 2.0 + radius;
+            float d = min(length(max(off, 0.0)) + min(max(off.x, off.y), 0.0),
+                length(max(off2, 0.0)) + min(max(off2.x, off2.y), 0.0)) - radius;
             float inside = clamp(0.5 - d * density, 0.0, 1.0);
             float dark = clamp(1.0 - d / ${REACH.toFixed(1)}, 0.0, 1.0);
             cogl_color_out = cogl_color_out * inside + vec4(0.0, 0.0, 0.0, shade * dark * dark * (1.0 - inside));
@@ -56,12 +58,14 @@ class TabletUXOutline extends Clutter.ShaderEffect {
         return this.canvas.texture;
     }
 
-    /** All of it in px of the screen, scale: of these to pixels. */
-    set([x0, y0, x1, y1], radius, shade, scale) {
+    /** Two windows, or twice the same. All of it in px of the screen, scale: of these to pixels. */
+    set([x0, y0, x1, y1], [x2, y2, x3, y3], radius, shade, scale) {
         const {width, height} = this.get_actor();
         this.set_uniform_float('size', 2, [width / scale, height / scale]);
         this.set_uniform_float('from', 2, [x0, y0]);
         this.set_uniform_float('to', 2, [x1, y1]);
+        this.set_uniform_float('from2', 2, [x2, y2]);
+        this.set_uniform_float('to2', 2, [x3, y3]);
         this.set_uniform_float('radius', 1, [radius]);
         this.set_uniform_float('shade', 1, [shade]);
         this.set_uniform_float('density', 1, [scale]);
@@ -93,6 +97,9 @@ export class Grow extends Scene {
         Object.assign(this, {_into: into, _bar: bar, _strip: strip, _host: host});
         this._front = global.get_window_actors().map(actor => actor.meta_window).filter(isShown).at(-1) ?? null;
         this._frame = this._outer(this._front);
+        // where the others are now: one of them may be going to stand beside it, see _match()
+        this._places = new Map(global.get_window_actors().map(a => a.meta_window).filter(isShown)
+            .map(w => [w, this._outer(w)]));
         this._bare = {};            // pictures of the strip and of the bar, see _part()
         attempt(() => (this._flies = this._part(!into)));
     }
@@ -156,13 +163,17 @@ export class Grow extends Scene {
         if (!window?.get_compositor_private() || window.is_fullscreen())
             return null;
         const {x, y, width, height} = window.get_frame_rect();
-        return {x, y, width, height, free: !window.is_maximized()};
+        return {x, y, width, height, free: !window.get_maximize_flags()};      // a half has square corners, too
     }
 
     // The others will be behind this one. In laptop mode they may come to light again.
     _visible(windows) {
         const front = this._into && this._front;
-        return front ? windows.filter(w => w === front || w.get_transient_for() === front) : windows;
+        if (!front)
+            return windows;
+        // the other one of a pair in view has to draw itself for its half just the same
+        const halves = this.halves(), both = halves.includes(front) ? halves : [front];
+        return windows.filter(w => both.includes(w) || w.get_transient_for() === front);
     }
 
     _watchWindows() {
@@ -202,14 +213,23 @@ export class Grow extends Scene {
                     picture.square(r, RADIUS / s);
                 return r;
             };
-            const regions = [region(before, into ? bar : strip, a), region(after, into ? strip : bar, b)];
-            if (regions.some(([x0, y0, x1, y1]) => x1 - x0 < 8 || y1 - y0 < 8))
+            const way = (from, to) => [region(from, into ? bar : strip, a), region(to, into ? strip : bar, b)];
+            const small = ([x0, y0, x1, y1]) => x1 - x0 < 8 || y1 - y0 < 8;
+            const regions = way(before, after);
+            if (regions.some(small))
                 return super._match(a, b);
+            // The other one of a pair in view goes to its half at the same time, under the one in front.
+            const halves = into ? this.halves() : [];
+            const other = halves.includes(this._front) ? halves.find(w => w !== this._front) : null;
+            let beside = this._places.get(other) && this._outer(other);
+            beside &&= way(this._places.get(other), beside);
+            if (beside?.some(small))
+                beside = null;
             if (regions.every(([x0, y0, x1]) => !x0 && !y0 && x1 === a.w)) {
                 found = this._compare(...into ? [b, strip, a, bar] : [a, strip, b, bar]);
             } else {
-                found = match(a, b, a.scale, [regions]);
-                this._ends = regions.map(r => r.map(v => v * a.scale));
+                found = match(a, b, a.scale, beside ? [beside, regions] : [regions]);
+                this._ends = [regions, beside ?? regions].map(two => two.map(r => r.map(v => v * a.scale)));
             }
         }
         this._layers(bar, strip, before?.free || after?.free);
@@ -298,8 +318,8 @@ export class Grow extends Scene {
         this._taskbar.forEach(layer => (layer.dy = this._bar * q));
         this._new.queue_redraw();       // or the outline would be put around the picture it had before
         if (this._outline) {
-            const [a, b] = this._ends;
-            this._outline.set(a.map((v, i) => lerp(v, b[i], p)), RADIUS * (1 - q), SHADE * clamp(q * 8, 0, 1) * (1 - q), this._scale);
+            const [one, two] = this._ends.map(([a, b]) => a.map((v, i) => lerp(v, b[i], p)));
+            this._outline.set(one, two, RADIUS * (1 - q), SHADE * clamp(q * 8, 0, 1) * (1 - q), this._scale);
         }
         if (this._tall) {
             this._low.opacity = Math.round(255 * (1 - clamp((q - FADE[0]) / (FADE[1] - FADE[0]), 0, 1)));

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- two halves: the key that parts the keyboard. Filled, not stroked: symbolic icons get their fill recoloured. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <path fill="#222222" fill-rule="evenodd" d="M2.25 3h2A2.25 2.25 0 0 1 6.5 5.25v5.5A2.25 2.25 0 0 1 4.25 13h-2A2.25 2.25 0 0 1 0 10.75v-5.5A2.25 2.25 0 0 1 2.25 3zM2.25 4.5a.75.75 0 0 0-.75.75v5.5c0 .41.34.75.75.75h2a.75.75 0 0 0 .75-.75v-5.5a.75.75 0 0 0-.75-.75z"/>
+  <path fill="#222222" fill-rule="evenodd" d="M11.75 3h2A2.25 2.25 0 0 1 16 5.25v5.5A2.25 2.25 0 0 1 13.75 13h-2a2.25 2.25 0 0 1-2.25-2.25v-5.5A2.25 2.25 0 0 1 11.75 3zM11.75 4.5a.75.75 0 0 0-.75.75v5.5c0 .41.34.75.75.75h2a.75.75 0 0 0 .75-.75v-5.5a.75.75 0 0 0-.75-.75z"/>
+  <path fill="#222222" d="M2.75 9h1a.75.75 0 0 1 0 1.5h-1a.75.75 0 0 1 0-1.5z"/>
+  <path fill="#222222" d="M12.25 9h1a.75.75 0 0 1 0 1.5h-1a.75.75 0 0 1 0-1.5z"/>
+</svg>

@@ -7,9 +7,10 @@ import Meta from 'gi://Meta';
 import Mtk from 'gi://Mtk';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {SHOW_WINDOW_ANIMATION_TIME} from 'resource:///org/gnome/shell/ui/windowManager.js';
 
 import {FADE_MS, Ink, light} from './ink.js';
-import {look, photograph} from './picture.js';
+import {look} from './picture.js';
 import {paint} from './scene.js';
 import {covered} from './taskbar.js';
 
@@ -17,13 +18,18 @@ export const STRIP_HEIGHT = 24;
 const TINT_MS = 220;
 export const JOINED = 0.3;      // how far the taskbar is out when nothing of the strip is left on it
 const LOOK_MS = 350;            // after the last touch, the app has had time to change
-const NEW_MS = 40;              // an app that has just come has painted its first picture by then
 const FAR = 9999;               // px; the screen may get wider
 const VEIL = 0.35;
 const PANE = 120;               // px; a column of the app has to be so wide to go on in the strip
 const THIN = 4;                 // px; what is not wider is a line between two of them, and changes no ink
 const PATCH = 96;               // px of the wallpaper that have one ink
 const UNKNOWN = [[0, FAR, 0]];  // as on something dark
+
+// What is known of the lower edge of each window, what the strip showed last, and the wallpaper. This outlives the
+// extension being turned off, which happens whenever the screen is locked: windows are the same objects afterwards.
+const edges = new WeakMap();    // window → columns, see _learn()
+let before = null;              // the columns of the last ground
+let paper = UNKNOWN;            // what comes to light beside them: [[x0, x1, light], …]
 
 // Not worth stopping anything for.
 const forgive = e => console.warn('tablet-ux: no colour for the strip:', e.message);
@@ -33,13 +39,17 @@ export class Strip {
     constructor(host) {
         this._host = host;
         this._taken = STRIP_HEIGHT;
-        this._edges = new WeakMap();    // what is known of the lower edge of each window
-        this._ground = this._beside = null;     // {actor, columns, lights}: of the app, and of its neighbour
-        this._paper = UNKNOWN;          // the wallpaper, which comes to light beside them: [[x0, x1, light], …]
+        this._edges = edges;            // what is known of the lower edge of each window, see above
+        this._ground = null;            // {actor, columns, lights}
+        this._paper = paper;
+        this._coming = new WeakSet();   // new windows that cannot be seen yet
+        this._parts = null;             // what a swipe has said is above the strip, see aside()
+        this._learning = new Set();     // the windows that are being looked at for it
         this._top = null;               // of the taskbar, px below that of the strip
         this._bare = false;             // the strip stands on the dark ground of the overview, see leave()
         /** What lies behind the strip now, for ink.js: [[x0, x1, light], …]. Whoever uses it is told of every change, see _tell(). */
         this.columns = UNKNOWN;
+        this._covered = null;           // [x0, x1, light] of what somebody else has laid over it, see cover()
         this._build();
     }
 
@@ -91,9 +101,17 @@ export class Strip {
         this.reserve();
         this.place();
         this._newPaper = true;          // while the strip was away nobody has listened, see below
-        this._lay([], 0);
+        // After unlocking, what stands here is still known, so it is right from the first frame on. If the app in front is
+        // another one now, which has never been looked at, the last ground stays until that has been done.
+        this.remembered = before !== null;
+        const windows = this._standing;
+        this._lay(windows.every(w => this._edges.has(w)) ? windows.flatMap(w => this._edge(w)) : before ?? [], 0);
         global.display.connectObject('notify::focus-window', () => this._onChange(), this);
-        global.window_manager.connectObject('size-changed', () => this._onChange(TINT_MS), this);     // it is on its way
+        // the two of a pair may change places without either of them getting another size
+        this._host.pairs.connectObject('changed', () => this._onChange(TINT_MS), this);
+        global.window_manager.connectObject(
+            'size-changed', () => this._onChange(TINT_MS),      // it is on its way
+            'map', (_, actor) => this._onMap(actor), this);
         Main.overview.connectObject('hidden', () => this.look(), this);
         // it comes back anew after every change of the screen, too, and the old one goes when the new one is there
         Main.layoutManager._backgroundGroup.connectObject('child-removed', () => {
@@ -108,7 +126,7 @@ export class Strip {
                 this.reserve(this._taken, global.display.get_monitor_geometry(primary));
         }, this);
         this._host.touches.connectObject('rest', () => this.look(), this);
-        this.look();
+        this.look(3, 0);                // at once, and quietly: only what has changed fades
     }
 
     hide() {
@@ -120,6 +138,7 @@ export class Strip {
         Main.overview.disconnectObject(this);
         Main.layoutManager._backgroundGroup.disconnectObject(this);
         this._host.touches.disconnectObject(this);
+        this._host.pairs.disconnectObject(this);
         this._stopLooking?.();
         this._stopLooking = null;
         Main.layoutManager.removeChrome(this.actor);
@@ -155,6 +174,22 @@ export class Strip {
                 new Meta.Strut({rect: new Mtk.Rectangle({x, y, width, height}), side: Meta.Side.BOTTOM}),
             ]);
         }
+    }
+
+    /**
+     * Lays something dark of one's own over its ground from x0 to x1, under all that is written. actor null: it is
+     * going away, in ms, and the ink changes along with it; whoever had laid it takes it off.
+     */
+    cover(actor, x0, x1, ms = FADE_MS) {
+        if (!actor) {
+            if (!this._covered)
+                return;
+            this._onChange(0);          // what stands here by now, at once: nobody has seen it change
+        }
+        this._covered = actor ? [x0, x1, light([34, 34, 38])] : null;
+        if (actor)
+            this.actor.insert_child_above(actor, this._grounds);
+        this._tell(ms);
     }
 
     /** The colour most of it has now, [r, g, b]. */
@@ -206,12 +241,43 @@ export class Strip {
     }
 
     // Another app is in front, or one of them has got another place. They have been there before,
-    // mostly, and bring their edges along.
-    _onChange(ms = 0) {
-        const windows = this._standing, known = windows.every(w => this._edges.has(w));
-        if (known && !this._beside)
-            this._lay(windows.flatMap(w => this._edge(w)), ms);
-        this.look(3, known ? LOOK_MS : NEW_MS);
+    // mostly, and bring their edges along. One that has never been looked at is looked at right now: waiting for a
+    // quiet moment would take until the overview is gone, and the finger with it. Behind the picture of a scene the
+    // ground changes at once: a turn takes its second picture right away, and a fade would be caught half way.
+    _onChange(ms = 0, mode = undefined) {
+        if (this._parts)
+            return;                 // a swipe says what is there
+        const unknown = this._standing.filter(w => !this._edges.has(w));
+        const lay = () => {
+            const windows = this._standing;
+            if (this.shown && !this._parts && windows.every(w => this._edges.has(w)))
+                this._lay(windows.flatMap(w => this._edge(w)), this._host.scene ? 0 : ms, mode);
+        };
+        if (unknown.length)
+            Promise.all(unknown.map(w => this._learn(w).catch(forgive))).then(lay);
+        else
+            lay();
+        this.look(3);
+    }
+
+    // A new window grows out of the strip, after the overview has gone if it was there. Its lower edge is looked at
+    // while it cannot be seen yet (what the app has drawn is there with the next frame), and the strip takes its colour
+    // as it shows, along the same curve.
+    _onMap(actor) {
+        const window = actor.meta_window;
+        if (window.window_type !== Meta.WindowType.NORMAL || actor.opacity)
+            return;             // it is there at once, without an animation
+        this._coming.add(window);
+        const learned = new Promise(resolve => global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
+            resolve(window.get_compositor_private() && this.shown && this._learn(window).catch(forgive));
+            return false;
+        }));
+        const id = actor.connect('notify::opacity', () => {
+            actor.disconnect(id);
+            this._coming.delete(window);
+            // a frame or two later than the window, so a little quicker than it
+            learned.then(() => this.shown && this._onChange(SHOW_WINDOW_ANIMATION_TIME * 0.7, Clutter.AnimationMode.EASE_OUT_EXPO));
+        });
     }
 
     // The windows that stand on the strip, the upper ones last: one that fills it, or two side by side.
@@ -220,10 +286,12 @@ export class Strip {
         const all = global.get_window_actors().map(a => a.meta_window), {width: whole} = this.actor;
         const workspace = global.workspace_manager.get_active_workspace(), found = new Map();
         for (const w of [...all, global.display.focus_window].reverse()) {
-            if (!w?.showing_on_its_workspace() || !w.located_on_workspace(workspace) || w.window_type === Meta.WindowType.DESKTOP)
+            if (!w?.showing_on_its_workspace() || !w.located_on_workspace(workspace) || w.window_type === Meta.WindowType.DESKTOP ||
+                this._coming.has(w))
                 continue;
             const {x, y, width, height} = w.get_frame_rect();
-            const fills = w.is_maximized() || x <= 0 && width >= whole && Math.abs(y + height - this._floor.y) <= 1;
+            // or reaches further down, as one that has not made way for the strip yet, just after unlocking
+            const fills = w.is_maximized() || x <= 0 && width >= whole && y + height >= this._floor.y - 1;
             const place = `${x} ${width}`;
             if ((fills || w.maximized_vertically) && !found.has(place))
                 found.set(place, w);    // what is behind another one does not matter
@@ -234,44 +302,62 @@ export class Strip {
     }
 
     async _look(again, ms = TINT_MS) {
-        if (!this.shown || Main.overview.visible)
+        if (!this.shown || this._parts)
             return;                 // it may have been turned off while a scene was being prepared
         if (this._taken > STRIP_HEIGHT)
             return;                 // the keyboard lies over it; without it the app has another lower edge again
         const windows = this._standing;
         // one that has not painted yet must not keep the others from being seen, nor itself the next time
         await Promise.all([...windows.map(w => this._learn(w)), this._learnPaper()].map(done => done.catch(forgive)));
+        if (!this.shown || this._parts)
+            return;                 // turned off meanwhile, or moving aside
         const now = this._standing;
-        if (!this.shown || this._beside || now.length !== windows.length || now.some((w, i) => w !== windows[i]))
+        if (now.length !== windows.length || now.some((w, i) => w !== windows[i]))
             return;
-        const columns = windows.flatMap(w => this._edge(w));
-        if (columns.length || !windows.length)
-            this._lay(columns, ms);
-        if (again > 0 && !this._stopLooking)
+        if (!windows.length || windows.some(w => this._edges.has(w)))
+            this._lay(windows.flatMap(w => this._edge(w)), ms);
+        // one that could not be seen yet is looked at once more, also when this was to be the last time
+        if (!this._stopLooking && (again > 0 || !again && windows.some(w => !this._edges.has(w))))
             this.look(again - 1);
     }
 
-    // What is known of the lower edge of a window, where the window is now.
-    _edge(window) {
+    // What is known of the lower edge of a window, where the window is now, or x and `width` wide.
+    _edge(window, ...at) {
         const {x, width} = window.is_maximized() ? {x: 0, width: FAR} : window.get_frame_rect();
+        const [left = x, wide = width] = at;
         const columns = this._edges.get(window) ?? [];
-        return columns.map(([x0, x1, color], i) => [x + x0, x + (i + 1 === columns.length ? width : x1), color]);
+        // in half of the screen an app is narrower than when it may have been looked at
+        return columns.map(([x0, x1, color], i) => [left + Math.min(x0, wide), left + (i + 1 === columns.length ? wide : Math.min(x1, wide)), color])
+            .filter(([x0, x1]) => x0 < x1);
     }
 
-    // A few rows above the last one, which may be a border. Of a window that is just coming from the side the picture
-    // would only have what is on the screen already: so it is where it belongs for as long as that takes.
+    // A few rows above the last one, which may be a border. A clone shows the window as the app has drawn it, wherever
+    // it is and whatever the shell does with it just now: behind others, hidden by the overview, not to be seen yet.
     async _learn(window) {
-        const {x, y, width, height} = window.get_frame_rect(), actor = window.get_compositor_private(), {translation_x: aside} = actor;
-        let small;
-        actor.translation_x = 0;
+        const {x, y, width, height} = window.get_frame_rect(), actor = window.get_compositor_private();
+        if (!width)
+            return null;        // the app is not ready yet
+        const area = {x, y: y + height - 3, width, height: 2};
+        const sheet = new Clutter.Actor(area), clone = new Clutter.Clone({source: actor, x: actor.x, y: actor.y});
+        let pictures;
+        Main.layoutManager.uiGroup.add_child(sheet);
+        Main.layoutManager.uiGroup.add_child(clone);
         try {
-            ({small} = photograph(actor, {x, y: y + height - 3, width, height: 2}));
+            clone.get_allocation_box();
+            // once over black and once over white: where the two differ, the app has drawn nothing, or lets something through
+            pictures = [[0, 0, 0], [255, 255, 255]].map(color => {
+                sheet.background_color = paint(color);
+                return look(area, 1);
+            });
         } finally {
-            actor.translation_x = aside;
+            clone.destroy();            // both lie over everything, see _lookAtPaper()
+            sheet.destroy();
         }
-        const picture = await small;
+        const [picture, other] = await Promise.all(pictures);
+        picture.dots.forEach((dot, i) => dot === other.dots[i] || (picture.dots[i] = 0));
         const columns = picture.columns(PANE);
         picture.release();
+        other.release();
         if (columns)
             this._edges.set(window, columns);
         return columns;
@@ -297,7 +383,7 @@ export class Strip {
         }
         picture.release();
         if (this.shown) {
-            this._paper = patches;
+            this._paper = paper = patches;
             this._tell(FADE_MS);
         }
     }
@@ -322,19 +408,20 @@ export class Strip {
         const actor = new Clutter.Actor({width, height, clip_to_allocation: true});
         if (!whole)
             actor.background_color = paint([0, 0, 0], VEIL);
-        for (const [x, end, color] of columns)
-            actor.add_child(new Clutter.Actor({x, width: end - x, height, background_color: paint(color)}));
+        for (const [x, end, color, alpha] of columns)
+            actor.add_child(new Clutter.Actor({x, width: end - x, height, background_color: paint(color, alpha)}));
         this._grounds.add_child(actor);
-        const lights = columns.filter(([x, end]) => end - x > THIN).map(([x, end, color]) => [x, end, light(color)]);
+        const lights = columns.filter(([x, end, , alpha = 1]) => end - x > THIN && alpha > 0.5).map(([x, end, color]) => [x, end, light(color)]);
         return {actor, columns, lights, whole};
     }
 
     // A new ground, in place of the one that is there.
-    _lay(columns, ms) {
+    _lay(columns, ms, mode = Clutter.AnimationMode.EASE_OUT_QUAD) {
         const old = this._ground;
+        before = columns;
         if (!old || String(old.columns) !== String(columns)) {
             const {actor, whole} = this._ground = this._make(columns);
-            const ease = {duration: ms, mode: Clutter.AnimationMode.EASE_OUT_QUAD, onStopped: () => old?.actor.destroy()};
+            const ease = {duration: ms, mode, onStopped: () => old?.actor.destroy()};
             if (whole) {
                 actor.opacity = 0;
                 actor.ease({opacity: 255, ...ease});
@@ -353,44 +440,42 @@ export class Strip {
         this._grounds.get_children().forEach(ground => ground === actor || ground.destroy());
     }
 
-    /** The app has been moved aside by `px`, and next to it is another one (or nothing), moved by `other`. */
-    aside(px, window, other) {
-        const late = this._beside?.window === null && this._edges.has(window);     // see below: that is a change, not a movement
-        if (window && window !== this._beside?.window) {
-            this._beside?.actor.destroy();
-            this._beside = {...this._make(this._edge(window)), window};
-            if (!this._edges.has(window)) {
-                this._learn(window).then(columns => {
-                    if (!columns || window !== this._beside?.window)
-                        return;
-                    this._beside.window = null;         // once more, with the ground it has now, even if the finger holds still
-                    this.aside(this._ground.actor.translation_x, window, this._beside.actor.translation_x);
-                }).catch(forgive);
+    /**
+     * While a swipe moves what stands on the strip, its ground is made of these, the later ones over the others:
+     * {window, x, width, from, to}: the lower edge of a window that is `width` wide at x, its ends carried on
+     * or cut off so that it goes from `from` to `to`. alpha: of one that is fading in.
+     */
+    aside(parts) {
+        this._parts = parts;
+        const columns = parts.flatMap(({window, x, width, from, to, alpha = 1}) => {
+            const own = this._edge(window, x, width);
+            if (!this._edges.has(window) && !this._learning.has(window)) {
+                this._learning.add(window);
+                this._learn(window).then(() => this._parts && this.aside(this._parts)).catch(forgive);
             }
-        }
-        this._ground.actor.translation_x = px;
-        this._beside?.actor.set({translation_x: other, visible: !!window});
-        this._tell(late ? FADE_MS : undefined);
+            return own.map(([x0, x1, c], i) => [i ? Math.max(from, x0) : from, i + 1 < own.length ? Math.min(to, x1) : to, c, alpha])
+                .filter(([x0, x1]) => x0 < x1);
+        });
+        this._lay(columns, 0);
     }
 
-    /** The way aside is over; `window`: the other app is in front now. */
-    settle(window) {
-        if (window && this._beside?.window === window)
-            [this._ground, this._beside] = [this._beside, this._ground];
-        this._beside?.actor.destroy();
-        this._beside = null;
-        this._ground.actor.translation_x = 0;
-        this._tell();
+    /** The swipe is over. */
+    settle() {
+        this._parts = null;
+        this._learning.clear();
+        if (this.shown)             // tablet mode may have ended meanwhile
+            this._onChange(TINT_MS);
     }
 
     // What lies behind the strip has moved, or it has become something else, in so many ms.
     _tell(ms) {
         const {width} = this.actor, all = [...this._paper];
-        for (const {actor: {translation_x: x}, lights, whole} of [this._ground, this._beside].filter(g => g?.actor.visible)) {
-            const veil = whole ? [] : this._paper.map(([x0, x1, l]) => [x0, x1, l * (1 - VEIL)]);
-            for (const [x0, x1, l] of [...veil, ...lights.map(([from, to, l]) => [x + from, x + to, l])])
-                all.push([Math.max(x, x0), Math.min(x + width, x1), l]);
-        }
+        const {lights, whole} = this._ground ?? {lights: [], whole: true};
+        const veil = whole ? [] : this._paper.map(([x0, x1, l]) => [x0, x1, l * (1 - VEIL)]);
+        for (const [x0, x1, l] of [...veil, ...lights])
+            all.push([Math.max(0, x0), Math.min(width, x1), l]);
+        if (this._covered)
+            all.push(this._covered);
         this.columns = this._bare ? UNKNOWN : all.filter(([x0, x1]) => x0 < x1);
         this._ink.set({columns: this.columns, edge: this._top}, ms);
         this._host.minis.ink(ms);

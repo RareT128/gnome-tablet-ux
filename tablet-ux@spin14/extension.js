@@ -9,15 +9,18 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Display} from './display.js';
+import {Chooser} from './chooser.js';
 import {Dock} from './dock.js';
 import {Grow} from './grow.js';
 import {Board} from './keyboard.js';
 import {Minis} from './minis.js';
 import {Windows} from './mode.js';
 import {Motion} from './motion.js';
+import {Pairs} from './pairs.js';
 import {fetch} from './picture.js';
 import {Rotation} from './rotation.js';
 import {attempt, Scene} from './scene.js';
+import {Snap} from './snap.js';
 import {Status} from './status.js';
 import {Strip, STRIP_HEIGHT} from './strip.js';
 import {Taskbar} from './taskbar.js';
@@ -26,7 +29,8 @@ import {Touches} from './touches.js';
 const CATCH_UP_MS = 1500;       // at rest for so long, there is time for work that was put off
 
 class Host {
-    constructor() {
+    constructor(settings) {
+        this.settings = settings;       // null: there are none, everything is as it is by default
         this.override = {tablet: null};
         this._monitors = global.backend.get_monitor_manager();
         this.injections = new InjectionManager();
@@ -50,7 +54,10 @@ class Host {
         this.status = new Status(this);
         this.dock = new Dock(this);
         this.board = new Board(this);
-        this.windows = new Windows();
+        this.snap = new Snap(this);
+        this.windows = new Windows(this);
+        this.pairs = new Pairs();
+        this.chooser = new Chooser(this);
         this.rotation = new Rotation(this);
         this.motion = new Motion(() => this.rotation.look());
 
@@ -71,8 +78,10 @@ class Host {
             () => this.motion?.destroy(),
             () => this.rotation?.destroy(),
             () => this.scene?.drop(),
+            () => this.chooser?.destroy(),
             () => this._settle(false),
-            () => this.windows?.destroy(),
+            () => this.windows?.destroy(),      // it needs the pairs
+            () => this.pairs?.destroy(),
             () => this.board?.destroy(),
             () => this.dock?.destroy(),
             () => this.status?.destroy(),
@@ -106,6 +115,11 @@ class Host {
             // in laptop mode it can be seen, so it has to be right in the new picture
             hold: () => this.tablet ? this.taskbar.hold() : () => {},
         });
+        scene.half = window => this.pairs?.where(window);
+        scene.halves = () => {
+            const windows = this.pairs?.seen(global.display.focus_window);
+            return windows?.length === 2 ? windows : [];
+        };
         scene.finished.then(() => {
             if (this.scene !== scene)
                 return;
@@ -129,7 +143,11 @@ class Host {
         this._settle(tablet);
         attempt(
             () => tablet ? this.windows.enter() : this.windows.leave(),
+            () => tablet && this.pairs.place(),
             () => this.windows.settle(),
+            // After unlocking, all of it is known: it is there in the first frame that can be seen, without an entrance.
+            () => this.strip.remembered && this.status.appear(),
+            () => this.strip.remembered && this.minis.appear(),
             () => this.status.reveal(),
             () => this.minis.reveal());
     }
@@ -153,6 +171,7 @@ class Host {
             }
         } else {
             attempt(
+                () => this.chooser?.close({now: true}),
                 () => this.board?.leave(),
                 () => this.dock?.leave(),
                 () => this.status?.hide(),
@@ -207,8 +226,11 @@ class Host {
     }
 
     _onMonitors() {
+        this.chooser.close({later: true});
         this._own();
         this.windows.place();
+        if (this._settled)
+            this.pairs.place();
         this.strip.place();
         this.minis.place();
         this.status.place();
@@ -223,11 +245,25 @@ class Host {
 
 export default class TabletUX extends Extension {
     enable() {
-        this._host = new Host();
+        this._host = new Host(this._settings());
     }
 
     disable() {
         this._host?.destroy();
         this._host = null;
+    }
+
+    // The settings are a comfort, not a need: with a schema that is missing, broken or from an
+    // older version, the extension works all the same.
+    _settings() {
+        try {
+            const settings = this.getSettings();
+            if (!settings.settings_schema.has_key('scrub-after-hold'))
+                throw new Error('the schema is from another version');
+            return settings;
+        } catch (e) {
+            console.warn(`tablet-ux: no settings, the defaults hold: ${e.message}`);
+            return null;
+        }
     }
 }

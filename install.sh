@@ -20,8 +20,9 @@ check() {
     local major file
     major=$(LC_ALL=C gnome-shell --version 2> /dev/null | grep -oE '[0-9]+' | head -n 1) || major=''
     [ -n "$major" ] || fail "GNOME Shell was not found."
-    for file in metadata.json stylesheet.css extension.js \
-        $(grep -hoE "(from|import) '\./[^']+" "$UUID"/*.js | sed 's|.*/||' | sort -u); do
+    for file in metadata.json stylesheet.css extension.js prefs.js schemas/org.gnome.shell.extensions.tablet-ux.gschema.xml \
+        $(grep -hoE "(from|import) '\./[^']+" "$UUID"/*.js | sed 's|.*/||' | sort -u) \
+        $(grep -hoE "tux-[a-z-]+\.svg" "$UUID"/*.js | sort -u); do
         [ -s "$UUID/$file" ] || fail "$UUID/$file is missing. Get the whole repository again."
     done
     grep -q "\"$major\"" "$UUID/metadata.json" ||
@@ -59,7 +60,14 @@ install_it() {
     check
     trap 'rm -rf "$NEW"' EXIT
     rm -rf "$NEW"
-    install -D -m 644 -t "$NEW" "$UUID"/{*.js,stylesheet.css,metadata.json}
+    install -D -m 644 -t "$NEW" "$UUID"/{*.js,*.svg,stylesheet.css,metadata.json}
+    install -D -m 644 -t "$NEW/schemas" "$UUID"/schemas/*.gschema.xml
+    # Without the compiled schema there is no setting, and all the rest works.
+    if command -v glib-compile-schemas > /dev/null; then
+        glib-compile-schemas --strict "$NEW/schemas"
+    else
+        echo "glib-compile-schemas was not found (it comes with GLib): installing without the settings page's switch."
+    fi
     take_away
     mkdir -p "$DATA/extensions"
     mv -T "$NEW" "$DATA/extensions/$UUID"
@@ -78,7 +86,7 @@ uninstall_it() {
 }
 
 pack_it() {
-    local files=("$UUID"/*.js)
+    local files=("$UUID"/*.{js,svg})
     gnome-extensions pack --force "${files[@]/#"$UUID/"/--extra-source=}" "$UUID"
     echo "Packed: $PWD/$UUID.shell-extension.zip"
 }

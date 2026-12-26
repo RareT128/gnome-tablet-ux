@@ -30,7 +30,9 @@ const resized = window => new Promise(resolve => {
 });
 
 export class Windows {
-    constructor() {
+    /** host: {pairs, snap}, see extension.js */
+    constructor(host) {
+        this._host = host;
         this._homeless = [];        // [window, place]: they have just left the full screen
     }
 
@@ -45,35 +47,66 @@ export class Windows {
 
     _letGo() {
         this._active = false;
+        this._host.snap.leave();
         global.display.disconnectObject(this);
         global.get_window_actors().forEach(({meta_window: window}) => window.disconnectObject(this));
     }
 
     enter() {
         this._active = true;
+        this._pairSides();
+        this._recallPairs();
+        this._host.snap.enter();
         for (const {meta_window: window} of global.get_window_actors()) {
-            if (ours.has(window) && window.is_maximized())
+            if (ours.has(window) && (window.is_maximized() || this._host.pairs.of(window)))
                 this._own(window);
             else
                 this._fill(window);
         }
         global.display.connectObject(
             'window-created', (_, window) => this._onCreated(window),
-            'grab-op-begin', (_, window) => (this._held = window?.maximized_vertically ? window : null),
-            'grab-op-end', (_, window) => this._onReleased(window), this);
+            // A finger that slides down from a header tears the window off. When it lets go, the window fills
+            // the screen again, unless it has been brought to an end of it.
+            'grab-op-begin', (_, window, op) => this._host.snap.begin(window, op),
+            'grab-op-end', (_, window) => this._host.snap.end(window), this);
     }
 
-    // A finger that slides down from a header tears the window off, from one side as well. When it lets go,
-    // the window fills the screen again, unless it has been put to a side.
-    _onReleased(window) {
-        if (window && window === this._held && window.get_compositor_private() && !window.maximized_vertically)
-            window.maximize();
-        this._held = null;
+    // Two that are in view side by side, as GNOME tiles them, stay together.
+    _pairSides() {
+        const workspace = global.workspace_manager.get_active_workspace();
+        const windows = global.get_window_actors().map(a => a.meta_window).reverse()     // the front one first
+            .filter(w => !w.minimized && w.located_on_workspace(workspace) && this._wants(w));
+        // the ones that are a pair already are in halves, and have their places
+        const sides = windows.filter(w => w.get_maximize_flags() === Meta.MaximizeFlags.VERTICAL && !this._host.pairs.of(w));
+        if (!sides.includes(windows[0]))
+            return;
+        const room = windows[0].get_work_area_current_monitor(), end = ({x, width}) => x + width;
+        const first = sides.find(w => w.get_frame_rect().x === room.x);
+        const second = sides.find(w => end(w.get_frame_rect()) === end(room));
+        if (!first || !second || first.get_frame_rect().width + second.get_frame_rect().width !== room.width)
+            return;
+        [first, second].forEach(w => this._remember(w));
+        this._host.pairs.join(first, second);
+    }
+
+    // The pairs of the last time in tablet mode come back, unless GNOME's tiling has given one of the two another.
+    _recallPairs() {
+        const {pairs} = this._host, windows = global.get_window_actors().map(a => a.meta_window);
+        const side = w => w.get_maximize_flags() === Meta.MaximizeFlags.VERTICAL && !pairs.of(w);
+        pairs.recall((...two) => {
+            const beside = (w, v) => !two.includes(v) && side(v) && v.get_workspace() === w.get_workspace() &&
+                v.get_frame_rect().x !== w.get_frame_rect().x;
+            if (two.some(w => side(w) && windows.some(v => beside(w, v))))
+                return false;
+            two.forEach(w => this._wants(w) && this._remember(w));     // before it is in its half
+            return true;
+        });
     }
 
     /** Returns the windows that are going to have their old size again; then settle() is due. */
     leave() {
         this._letGo();
+        this._host.pairs?.clear();
         const back = [...ours].filter(([window]) => window.get_compositor_private() && window.is_maximized());
         ours.clear();
         for (const [window, place] of back) {
@@ -81,7 +114,9 @@ export class Windows {
             left.set(window, {place, width, height, at: GLib.get_monotonic_time()});
             this._quietly(window, () => {
                 window.unmaximize();
-                this._place(window, place);     // two windows side by side only had their size from that
+                if (place?.flags)
+                    window.set_maximize_flags(place.flags);     // it was at one side of the screen
+                this._place(window, place);
             });
         }
         this._homeless.push(...back);
@@ -170,13 +205,19 @@ export class Windows {
     _fill(window) {
         if (window.is_fullscreen())
             window.connectObject('notify::fullscreen', () => this._afterFilm(window), this);
-        if (window.is_maximized() || !this._wants(window))
+        if (window.is_maximized() || !this._wants(window) || this._host.pairs.of(window))
             return;
+        this._remember(window);
+        this._quietly(window, () => window.maximize());
+    }
+
+    // Where it is now is where it has to go back to.
+    _remember(window) {
         const {x, y, width, height} = window.get_frame_rect(), was = left.get(window);
         // folded back so soon that it still is in full size, or on its way: that is not a place of its own
         const soon = was && GLib.get_monotonic_time() - was.at < LATE_US;
-        this._own(window, soon || isFull(window) ? was.place : {on: screen(), x, y, width, height});
-        this._quietly(window, () => window.maximize());
+        const flags = window.get_maximize_flags();
+        this._own(window, soon || isFull(window) ? was.place : {on: screen(), x, y, width, height, flags});
     }
 
     // Back from the full screen, it would only be as big as it was in laptop mode.

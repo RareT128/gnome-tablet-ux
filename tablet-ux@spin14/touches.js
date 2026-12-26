@@ -35,6 +35,11 @@ export class Touches extends EventEmitter {
         return this._points.size > 0;
     }
 
+    /** [slot, {x, y} where it went down] of the only finger on the screen, or null. */
+    get single() {
+        return this._points.size === 1 ? [...this._points][0] : null;
+    }
+
     /** Milliseconds since the screen was last touched. */
     get idle() {
         return this._points.size ? 0 : now() - this._last;

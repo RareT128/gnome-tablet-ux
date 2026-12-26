@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tablet-ux" path="/org/gnome/shell/extensions/tablet-ux/">
+    <key name="scrub-after-hold" type="b">
+      <default>false</default>
+      <summary>Hold the pill to wind through apps</summary>
+      <description>A quick swipe along the pill then leads to the neighbour only. To wind through all apps, rest the finger on the pill for a moment first.</description>
+    </key>
+  </schema>
+</schemalist>
